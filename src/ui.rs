@@ -52,6 +52,7 @@ enum RestartState {
 }
 
 pub struct PoetApp {
+    find: crate::find::DocumentFind,
     history: Option<history::History>,
     _history_temp: Option<tempfile::TempDir>,
     document_id: String,
@@ -202,6 +203,7 @@ impl PoetApp {
         }
         let (tx, rx) = mpsc::channel();
         let mut app = Self {
+            find: Default::default(),
             history,
             _history_temp: history_temp,
             document_id,
@@ -1321,6 +1323,7 @@ impl PoetApp {
     }
 
     fn replace_document(&mut self, text: String, path: Option<PathBuf>) {
+        self.find = Default::default();
         self.stress_marks.clear();
         self.meter_overrides.clear();
         self.meter_line = None;
@@ -2338,6 +2341,9 @@ impl PoetApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("ВАШ ТЕКСТ").size(11.0).strong().color(MUTED));
                     ui.add_space(8.0);
+                    if ui.button("Найти").on_hover_text("Найти в тексте · Ctrl+F").clicked() {
+                        self.find.show(ctx);
+                    }
                     if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("Отменить").wrap_mode(egui::TextWrapMode::Extend))
                         .on_hover_text("Отменить последнюю правку · Ctrl+Z").clicked() {
                         self.undo();
@@ -2368,6 +2374,11 @@ impl PoetApp {
                         });
                     }
                 });
+                if self.find.open {
+                    if let Some(offset) = self.find.bar(ui, &self.text, self.revision, self.poem_editor_id) {
+                        self.requested_scroll = Some(core::byte_to_char(&self.text, offset));
+                    }
+                }
                 if self.stress_mode {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("Подсвечены слова без выбранного ударения · клик по слову или Ctrl+Enter — варианты").small().color(MUTED));
@@ -2457,9 +2468,13 @@ impl PoetApp {
                     .map(|selection| selection.span.clone());
                 let stress_highlights = self.stress_analysis.clone().filter(|_| self.stress_mode);
                 let analyzed_text = &self.stress_text;
+                let found = self.find.active();
                 let mut layouter = |ui: &egui::Ui, text: &str, wrap_width: f32| {
                     let mut job = layout_poem(text, selected.as_ref());
                     if text == analyzed_text { if let Some(analysis) = &stress_highlights { highlight_unresolved(&mut job, analysis); } }
+                    if let Some(span) = found {
+                        if text == previous.text { crate::find::highlight(&mut job, span); }
+                    }
                     job.wrap.max_width = wrap_width;
                     ui.fonts(|fonts| fonts.layout_job(job))
                 };
@@ -3467,7 +3482,22 @@ impl eframe::App for PoetApp {
         }
         self.receive_background();
         self.receive_history();
+        if self.pending_action.is_none()
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
+        {
+            self.find.show(ctx);
+        }
+        if self.find.open
+            && self.pending_action.is_none()
+            && self.stress_selected.is_none()
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.find
+                .close(ctx, self.poem_editor_id, &self.text, self.revision);
+        }
+        let find_focused = self.find.focused(ctx);
         let open_stress = self.stress_mode
+            && !find_focused
             && self.pending_action.is_none()
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
         if self.stress_mode
@@ -3494,12 +3524,13 @@ impl eframe::App for PoetApp {
         }
         let (undo, redo, save, open) = ctx.input_mut(|input| {
             (
-                input.consume_key(egui::Modifiers::COMMAND, egui::Key::Z),
-                input.consume_key(egui::Modifiers::COMMAND, egui::Key::Y)
-                    || input.consume_key(
-                        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
-                        egui::Key::Z,
-                    ),
+                !find_focused && input.consume_key(egui::Modifiers::COMMAND, egui::Key::Z),
+                !find_focused
+                    && (input.consume_key(egui::Modifiers::COMMAND, egui::Key::Y)
+                        || input.consume_key(
+                            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                            egui::Key::Z,
+                        )),
                 input.consume_key(egui::Modifiers::COMMAND, egui::Key::S),
                 input.consume_key(egui::Modifiers::COMMAND, egui::Key::O),
             )
