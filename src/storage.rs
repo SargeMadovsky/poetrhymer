@@ -15,6 +15,8 @@ pub struct Session {
     #[serde(default)]
     pub last_document_folder: Option<PathBuf>,
     #[serde(default)]
+    pub recent_files: Vec<PathBuf>,
+    #[serde(default)]
     pub file_path: Option<PathBuf>,
     #[serde(default)]
     pub compact_rhymes: bool,
@@ -204,6 +206,7 @@ mod tests {
             dictionary_folder: String::new(),
             rhyme_links: vec![],
             last_document_folder: Some(dir.path().into()),
+            recent_files: vec![path.clone()],
             file_path: Some(path.clone()),
             compact_rhymes: true,
             stress_marks: vec![crate::stress::Mark {

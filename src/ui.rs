@@ -103,6 +103,7 @@ pub struct PoetApp {
     document_title: Option<String>,
     file_path: Option<PathBuf>,
     last_document_folder: Option<PathBuf>,
+    recent_files: Vec<PathBuf>,
     revision: u64,
     undo: Vec<DocumentState>,
     redo: Vec<DocumentState>,
@@ -175,6 +176,7 @@ impl PoetApp {
             dictionary_folder: default_folder.to_string_lossy().into_owned(),
             rhyme_links: Vec::new(),
             last_document_folder: None,
+            recent_files: Vec::new(),
             file_path: None,
             compact_rhymes: false,
             stress_marks: Vec::new(),
@@ -260,6 +262,7 @@ impl PoetApp {
             text: session.text,
             file_path,
             last_document_folder: session.last_document_folder,
+            recent_files: session.recent_files.into_iter().take(5).collect(),
             revision: 0,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -622,6 +625,7 @@ impl PoetApp {
             dictionary_folder: self.dictionary_folder.clone(),
             rhyme_links: self.rhyme_links.clone(),
             last_document_folder: self.last_document_folder.clone(),
+            recent_files: self.recent_files.clone(),
             file_path: self.file_path.clone(),
             compact_rhymes: self.compact_rhymes,
             stress_marks: self.stress_marks.clone(),
@@ -1329,6 +1333,9 @@ impl PoetApp {
             }
             PendingAction::Open(path) => match storage::read_text(&path) {
                 Ok(text) => {
+                    self.recent_files.retain(|recent| recent != &path);
+                    self.recent_files.insert(0, path.clone());
+                    self.recent_files.truncate(5);
                     let metadata = self
                         .history
                         .as_ref()
@@ -1453,9 +1460,37 @@ impl PoetApp {
                         {
                             self.save(false);
                         }
-                        if ui.button("Открыть").on_hover_text("Ctrl+O").clicked() {
-                            self.open(ctx);
-                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 1.0;
+                            if ui.button("Открыть").on_hover_text("Ctrl+O").clicked() {
+                                self.open(ctx);
+                            }
+                            let menu = ui.menu_button("▾", |ui| {
+                                ui.label(RichText::new("Последние файлы").strong());
+                                if self.recent_files.is_empty() {
+                                    ui.label(RichText::new("Список пока пуст").color(MUTED));
+                                }
+                                let mut chosen = None;
+                                for path in &self.recent_files {
+                                    let name = path
+                                        .file_name()
+                                        .unwrap_or(path.as_os_str())
+                                        .to_string_lossy();
+                                    if ui
+                                        .add(egui::Button::new(name).truncate())
+                                        .on_hover_text(path.display().to_string())
+                                        .clicked()
+                                    {
+                                        chosen = Some(path.clone());
+                                    }
+                                }
+                                if let Some(path) = chosen {
+                                    ui.close_menu();
+                                    self.request_action(PendingAction::Open(path), ctx);
+                                }
+                            });
+                            menu.response.on_hover_text("Последние открытые файлы");
+                        });
                         if ui.button("Новый").clicked() {
                             self.request_action(PendingAction::New, ctx);
                         }
