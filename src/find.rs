@@ -8,6 +8,7 @@ pub struct DocumentFind {
     query: String,
     matches: Vec<Range<usize>>,
     current: usize,
+    highlight_all: bool,
     revision: Option<u64>,
 }
 
@@ -37,6 +38,16 @@ impl DocumentFind {
 
     pub fn active(&self) -> Option<&Range<usize>> {
         self.matches.get(self.current).filter(|_| self.open)
+    }
+
+    pub fn highlight(&self, job: &mut egui::text::LayoutJob) {
+        let Some(active) = self.active() else { return };
+        let matches = if self.highlight_all {
+            self.matches.as_slice()
+        } else {
+            std::slice::from_ref(active)
+        };
+        highlight(job, matches, active);
     }
 
     pub fn close(
@@ -124,6 +135,7 @@ impl DocumentFind {
             } else if !self.query.is_empty() {
                 ui.label("Ничего не найдено");
             }
+            ui.checkbox(&mut self.highlight_all, "Подсветить все");
             if ui.button("Закрыть").on_hover_text("Esc").clicked() {
                 self.close(ui.ctx(), editor, text, revision);
             }
@@ -132,28 +144,34 @@ impl DocumentFind {
     }
 }
 
-pub fn highlight(job: &mut egui::text::LayoutJob, span: &Range<usize>) {
+fn highlight(job: &mut egui::text::LayoutJob, matches: &[Range<usize>], active: &Range<usize>) {
+    let mut index = 0;
     for section in std::mem::take(&mut job.sections) {
-        let range = section.byte_range.clone();
-        let intersection = range.start.max(span.start)..range.end.min(span.end);
-        if intersection.is_empty() {
-            job.sections.push(section);
-            continue;
-        }
-        for part in [
-            range.start..intersection.start,
-            intersection.clone(),
-            intersection.end..range.end,
-        ] {
-            if !part.is_empty() {
-                let mut fragment = section.clone();
-                if part == intersection {
-                    fragment.format.background = Color32::from_rgb(103, 78, 32);
-                    fragment.format.color = Color32::WHITE;
-                }
-                fragment.byte_range = part;
-                job.sections.push(fragment);
+        let mut start = section.byte_range.start;
+        while start < section.byte_range.end {
+            while matches.get(index).is_some_and(|span| span.end <= start) {
+                index += 1;
             }
+            let mut fragment = section.clone();
+            if start != section.byte_range.start {
+                fragment.leading_space = 0.0;
+            }
+            let end = match matches.get(index) {
+                Some(span) if span.start <= start => {
+                    fragment.format.background = if span == active {
+                        Color32::from_rgb(112, 70, 160)
+                    } else {
+                        Color32::from_rgb(66, 47, 94)
+                    };
+                    fragment.format.color = Color32::WHITE;
+                    span.end.min(section.byte_range.end)
+                }
+                Some(span) => span.start.min(section.byte_range.end),
+                None => section.byte_range.end,
+            };
+            fragment.byte_range = start..end;
+            job.sections.push(fragment);
+            start = end;
         }
     }
 }

@@ -2440,7 +2440,7 @@ impl PoetApp {
                     .map(|selection| selection.span.clone());
                 let stress_highlights = self.stress_analysis.clone().filter(|_| self.editor_tab == EditorTab::Stress);
                 let analyzed_text = &self.stress_text;
-                let found = self.find.active();
+                let find = &self.find;
                 let inline_meter = self.editor_tab == EditorTab::Meter;
                 let hide_accents = self.editor_tab == EditorTab::Format;
                 let mut layouter = |ui: &egui::Ui, text: &str, wrap_width: f32| {
@@ -2449,9 +2449,7 @@ impl PoetApp {
                         if part.format.font_id.size == 21.0 { part.format.font_id = verse_font(21.0); }
                     }
                     if text == analyzed_text { if let Some(analysis) = &stress_highlights { highlight_unresolved(&mut job, analysis); } }
-                    if let Some(span) = found {
-                        if text == previous.text { crate::find::highlight(&mut job, span); }
-                    }
+                    if text == previous.text { find.highlight(&mut job); }
                     job.wrap.max_width = if inline_meter { f32::INFINITY } else { wrap_width };
                     compact_written_accents(&mut job);
                     ui.fonts(|fonts| fonts.layout_job(job))
