@@ -1460,43 +1460,80 @@ impl PoetApp {
                         {
                             self.save(false);
                         }
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 1.0;
-                            if ui.button("Открыть").on_hover_text("Ctrl+O").clicked() {
-                                self.open(ctx);
-                            }
-                            let menu = ui.menu_button("▾", |ui| {
-                                ui.label(RichText::new("Последние файлы").strong());
-                                if self.recent_files.is_empty() {
-                                    ui.label(RichText::new("Список пока пуст").color(MUTED));
-                                }
-                                let mut chosen = None;
-                                for path in &self.recent_files {
-                                    let name = path
-                                        .file_name()
-                                        .unwrap_or(path.as_os_str())
-                                        .to_string_lossy();
-                                    if ui
-                                        .add(egui::Button::new(name).truncate())
-                                        .on_hover_text(path.display().to_string())
-                                        .clicked()
-                                    {
-                                        chosen = Some(path.clone());
-                                    }
-                                }
-                                if let Some(path) = chosen {
-                                    ui.close_menu();
-                                    self.request_action(PendingAction::Open(path), ctx);
-                                }
-                            });
-                            menu.response.on_hover_text("Последние открытые файлы");
-                        });
+                        let spacing = ui.spacing().item_spacing.x;
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        let arrow = ui
+                            .add(
+                                egui::Button::new("")
+                                    .min_size(egui::vec2(30.0, ui.spacing().interact_size.y))
+                                    .corner_radius(egui::CornerRadius {
+                                        nw: 0,
+                                        sw: 0,
+                                        ne: 6,
+                                        se: 6,
+                                    }),
+                            )
+                            .on_hover_text("Последние открытые файлы");
+                        ui.spacing_mut().item_spacing.x = spacing;
+                        let open = ui
+                            .add(
+                                egui::Button::new("Открыть")
+                                    .min_size(egui::vec2(0.0, arrow.rect.height()))
+                                    .corner_radius(egui::CornerRadius {
+                                        nw: 6,
+                                        sw: 6,
+                                        ne: 0,
+                                        se: 0,
+                                    }),
+                            )
+                            .on_hover_text("Ctrl+O");
+                        self.recent_files_menu(ui, &arrow);
+                        if open.clicked() {
+                            self.open(ctx);
+                        }
                         if ui.button("Новый").clicked() {
                             self.request_action(PendingAction::New, ctx);
                         }
                     });
                 });
             });
+    }
+
+    fn recent_files_menu(&mut self, ui: &egui::Ui, arrow: &egui::Response) {
+        arrow.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                ui.is_enabled(),
+                "Последние открытые файлы",
+            )
+        });
+        let center = arrow.rect.center();
+        ui.painter().add(egui::Shape::line(
+            vec![
+                center + egui::vec2(-4.0, -2.0),
+                center + egui::vec2(0.0, 2.0),
+                center + egui::vec2(4.0, -2.0),
+            ],
+            Stroke::new(1.5_f32, INK),
+        ));
+
+        let id = arrow.id.with("recent_files");
+        if arrow.clicked() {
+            ui.memory_mut(|memory| memory.toggle_popup(id));
+        }
+        if !ui.memory(|memory| memory.is_popup_open(id)) {
+            return;
+        }
+        let popup = recent_files_popup(ui.ctx(), id, arrow.rect, &self.recent_files);
+        if popup.inner.is_some()
+            || ui.input(|input| input.key_pressed(egui::Key::Escape))
+            || (arrow.clicked_elsewhere() && popup.response.clicked_elsewhere())
+        {
+            ui.memory_mut(|memory| memory.close_popup());
+        }
+        if let Some(path) = popup.inner {
+            self.request_action(PendingAction::Open(path), ui.ctx());
+        }
     }
 
     fn navigate_to(&mut self, byte: usize) {
@@ -4002,6 +4039,106 @@ fn paint_stresses(
     hit
 }
 
+fn recent_files_popup(
+    ctx: &egui::Context,
+    id: egui::Id,
+    anchor: egui::Rect,
+    paths: &[PathBuf],
+) -> egui::InnerResponse<Option<PathBuf>> {
+    egui::Area::new(id)
+        .kind(egui::UiKind::Popup)
+        .order(egui::Order::Foreground)
+        .pivot(egui::Align2::RIGHT_TOP)
+        .fixed_pos(anchor.right_bottom() + egui::vec2(0.0, 2.0))
+        .show(ctx, |ui| {
+            let frame = egui::Frame::popup(ui.style());
+            let inset = 10.0;
+            let text_limit = (anchor.right()
+                - ctx.screen_rect().left()
+                - frame.total_margin().sum().x
+                - 2.0 * inset)
+                .clamp(1.0, 380.0);
+            let layout = |text: egui::WidgetText| {
+                text.into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Truncate),
+                    text_limit,
+                    egui::TextStyle::Button,
+                )
+            };
+            let empty = paths.is_empty().then(|| layout("Список пока пуст".into()));
+            let rows: Vec<_> = paths
+                .iter()
+                .map(|path| {
+                    let name = path
+                        .file_name()
+                        .unwrap_or(path.as_os_str())
+                        .to_string_lossy();
+                    let galley = layout(name.as_ref().into());
+                    (path, name, galley)
+                })
+                .collect();
+            let width = rows
+                .iter()
+                .map(|(_, _, galley)| galley.size().x)
+                .chain(empty.iter().map(|galley| galley.size().x))
+                .fold(0.0, f32::max)
+                + 2.0 * inset;
+            frame
+                .show(ui, |ui| {
+                    ui.set_width(width);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    if let Some(galley) = empty {
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(width, galley.size().y + 8.0),
+                            egui::Sense::hover(),
+                        );
+                        let pos = egui::pos2(
+                            rect.right() - inset - galley.size().x,
+                            rect.center().y - galley.size().y * 0.5,
+                        );
+                        ui.painter().galley(pos, galley, MUTED);
+                    }
+                    let mut chosen = None;
+                    for (index, (path, name, galley)) in rows.into_iter().enumerate() {
+                        if index > 0 {
+                            ui.separator();
+                        }
+                        let (rect, row) =
+                            ui.allocate_exact_size(egui::vec2(width, 32.0), egui::Sense::click());
+                        row.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                ui.is_enabled(),
+                                name.as_ref(),
+                            )
+                        });
+                        if row.hovered() || row.has_focus() {
+                            ui.painter().rect_filled(
+                                rect,
+                                4.0,
+                                ui.visuals().widgets.hovered.weak_bg_fill,
+                            );
+                        }
+                        let pos = egui::pos2(
+                            rect.right() - inset - galley.size().x,
+                            rect.center().y - galley.size().y * 0.5,
+                        );
+                        ui.painter().galley(pos, galley, INK);
+                        if row
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(path.display().to_string())
+                            .clicked()
+                        {
+                            chosen = Some(path.clone());
+                        }
+                    }
+                    chosen
+                })
+                .inner
+        })
+}
+
 fn outline_link(ui: &mut egui::Ui, title: &str, active: bool, line: usize) -> egui::Response {
     let response = ui
         .scope(|ui| {
@@ -4478,6 +4615,94 @@ mod navigation_tests {
         }
         drop(run);
         assert_eq!(text, original);
+    }
+
+    #[test]
+    fn recent_files_popup_stays_compact_and_selects_across_the_row() {
+        let ctx = egui::Context::default();
+        let paths: Vec<_> = [
+            "Первый.txt",
+            "Второй.txt",
+            "Третий.txt",
+            "Четвёртый.txt",
+            "Очень длинное название файла с несколькими словами и описанием черновика.txt",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+        let id = egui::Id::new("recent_files_test");
+        let anchor = egui::Rect::from_min_size(egui::pos2(660.0, 20.0), egui::vec2(30.0, 32.0));
+        for height in [760.0, 1368.0] {
+            let run = |events, files: &[PathBuf]| {
+                let mut bounds = egui::Rect::NOTHING;
+                let mut chosen = None;
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1000.0, height),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let popup = recent_files_popup(ctx, id, anchor, files);
+                        bounds = popup.response.rect;
+                        chosen = popup.inner;
+                    },
+                );
+                (bounds, chosen, output)
+            };
+            run(vec![], &paths);
+            let (bounds, _, output) = run(vec![], &paths);
+            assert!((160.0..230.0).contains(&bounds.height()), "{bounds:?}");
+            assert!((bounds.right() - anchor.right()).abs() <= 1.0, "{bounds:?}");
+            let rows: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| {
+                    if let egui::Shape::Text(text) = &shape.shape {
+                        Some((
+                            text.pos.x + text.galley.size().x,
+                            text.pos.y + text.galley.size().y * 0.5,
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            assert_eq!(rows.len(), paths.len());
+            assert!(rows
+                .windows(2)
+                .all(|pair| (pair[1].0 - pair[0].0).abs() <= 1.0));
+            let pos = egui::pos2(bounds.left() + 12.0, rows[0].1);
+            let (_, _, hovered) = run(vec![egui::Event::PointerMoved(pos)], &paths);
+            assert!(hovered.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Rect(row)
+                    if row.rect.contains(pos) && row.rect.height() == 32.0 && row.rect.width() >= bounds.width() - 20.0)
+            }));
+            for pressed in [true, false] {
+                let (_, chosen, _) = run(
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    &paths,
+                );
+                if !pressed {
+                    assert_eq!(chosen.as_ref(), Some(&paths[0]));
+                }
+            }
+            run(vec![], &paths[..1]);
+            let (short, _, _) = run(vec![], &paths[..1]);
+            assert!(short.width() + 100.0 < bounds.width(), "{short:?}");
+            assert!((short.right() - anchor.right()).abs() <= 1.0);
+        }
     }
 
     #[test]
