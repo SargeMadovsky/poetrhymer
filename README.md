@@ -4,7 +4,7 @@
 
 **[Скачать для Windows](https://github.com/SargeMadovsky/poetrhymer/releases/latest)** · Windows x64 · v0.3.14
 
-[![Poetrhymer: редактор стихов с подсветкой последних слов и панелью подбора рифм](assets/readme/poetrhymer.png)](assets/readme/poetrhymer.png)
+[![Poetrhymer: вкладка «Ударения» с текстом песни, навигацией по секциям и панелью рифм](assets/readme/poetrhymer.png)](assets/readme/poetrhymer.png)
 
 ## Что умеет
 
