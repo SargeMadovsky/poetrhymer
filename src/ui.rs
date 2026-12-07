@@ -2442,6 +2442,7 @@ impl PoetApp {
                 let analyzed_text = &self.stress_text;
                 let found = self.find.active();
                 let inline_meter = self.editor_tab == EditorTab::Meter;
+                let hide_accents = self.editor_tab == EditorTab::Format;
                 let mut layouter = |ui: &egui::Ui, text: &str, wrap_width: f32| {
                     let mut job = layout_poem(text, selected.as_ref(), inline_meter);
                     for part in &mut job.sections {
@@ -2466,6 +2467,7 @@ impl PoetApp {
                     .show(ui, |ui| {
                         ui.horizontal_top(|ui| {
                         ui.add_space(26.0);
+                        let command_start = ctx.output(|output| output.commands.len());
                         let output = egui::TextEdit::multiline(&mut self.text)
                             .id(editor_id)
                             .font(FontId::proportional(21.0))
@@ -2475,7 +2477,16 @@ impl PoetApp {
                             .hint_text("[Куплет 1]\nНачните писать или вставьте заготовку…")
                             .layouter(&mut layouter)
                             .show(ui);
-                        for row in &output.galley.rows {
+                        if hide_accents {
+                            ctx.output_mut(|output| {
+                                for command in &mut output.commands[command_start..] {
+                                    if let egui::OutputCommand::CopyText(text) = command {
+                                        *text = stress::clean(text);
+                                    }
+                                }
+                            });
+                        }
+                        for row in output.galley.rows.iter().filter(|_| !hide_accents) {
                             if !ui.clip_rect().intersects(row.rect.translate(output.galley_pos.to_vec2())) { continue; }
                             for pair in row.glyphs.windows(2) {
                                 if pair[1].chr == '\u{301}' && stress::is_vowel(pair[0].chr) {
