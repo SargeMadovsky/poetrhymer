@@ -1,7 +1,51 @@
 //! Conservative syllabic-tonic fitting, not a pronunciation or semantic model.
 use crate::{core, stress};
+use hyphenation::{Hyphenator, Language, Load, Standard};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
+use std::sync::LazyLock;
+
+static RUSSIAN: LazyLock<Standard> = LazyLock::new(|| {
+    let data = include_bytes!("../assets/hyphenation/ru.standard.bincode");
+    Standard::from_reader(Language::Russian, &mut &data[..])
+        .expect("bundled Russian TeX dictionary")
+});
+
+fn word_breaks(line: &str, base: usize) -> Vec<usize> {
+    let mut breaks = Vec::new();
+    let mut normalized = String::new();
+    let mut offsets = Vec::new();
+    // The library returns UTF-8 byte offsets. Retain the source position for
+    // each Russian letter even when a written accent was skipped.
+    for (i, c) in line
+        .char_indices()
+        .chain(std::iter::once((line.len(), ' ')))
+    {
+        if matches!(c, 'а'..='я' | 'А'..='Я' | 'ё' | 'Ё') {
+            offsets.push(base + i);
+            normalized.extend(c.to_lowercase());
+        } else if c != '\u{301}' && !normalized.is_empty() {
+            if normalized
+                .chars()
+                .filter(|c| stress::is_vowel(*c))
+                .nth(1)
+                .is_some()
+            {
+                // Every normalized Russian letter occupies two UTF-8 bytes.
+                breaks.extend(
+                    RUSSIAN
+                        .hyphenate(&normalized)
+                        .breaks
+                        .iter()
+                        .map(|byte| offsets[*byte / 2]),
+                );
+            }
+            normalized.clear();
+            offsets.clear();
+        }
+    }
+    breaks
+}
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Meter {
@@ -37,21 +81,21 @@ impl Meter {
             Self::Anapest => "∪ ∪ —",
         }
     }
-    fn period(self) -> usize {
+    pub fn period(self) -> usize {
         if matches!(self, Self::Iamb | Self::Trochee) {
             2
         } else {
             3
         }
     }
-    fn phase(self) -> usize {
+    pub fn phase(self) -> usize {
         match self {
             Self::Iamb | Self::Amphibrach => 1,
             Self::Anapest => 2,
             _ => 0,
         }
     }
-    fn strong(self, i: usize, feet: usize) -> bool {
+    pub fn strong(self, i: usize, feet: usize) -> bool {
         i >= self.phase()
             && (i - self.phase()).is_multiple_of(self.period())
             && (i - self.phase()) / self.period() < feet
@@ -187,6 +231,9 @@ pub fn rebase(before: &str, after: &str, overrides: &mut Vec<Override>) {
 }
 
 pub fn resolve<'a>(text: &str, line: usize, overrides: &'a [Override]) -> Option<&'a Override> {
+    if overrides.is_empty() {
+        return None;
+    }
     for scope in [Scope::Line, Scope::Section] {
         if let Some((start, guard)) = anchor(text, line, scope) {
             if let Some(item) = overrides
@@ -238,6 +285,7 @@ pub struct Line {
     pub start: usize,
     pub section: usize,
     pub vowels: Vec<usize>,
+    pub syllable_spans: Vec<Range<usize>>,
     words: Vec<Word>,
     pub coverage: f32,
     pub anchors: usize,
@@ -387,6 +435,54 @@ fn fit_feet(line: &Line, meter: Meter, feet: usize) -> Fit {
     }
 }
 
+// Display slices, one per vowel. Keep punctuation and vowelless words in the
+// line, and keep combining accents attached to the preceding vowel.
+fn syllable_spans(text: &str, span: Range<usize>, vowels: &[usize]) -> Vec<Range<usize>> {
+    let breaks = word_breaks(&text[span.clone()], span.start);
+    let mut start = span.start;
+    let mut spans = Vec::with_capacity(vowels.len());
+    for pair in vowels.windows(2) {
+        let after_vowel = pair[0] + text[pair[0]..].chars().next().unwrap().len_utf8();
+        let between = &text[after_vowel..pair[1]];
+        let boundary = if let Some((i, ch)) = between
+            .char_indices()
+            .find(|(_, c)| !c.is_alphabetic() && *c != '\u{301}')
+        {
+            i + ch.len_utf8()
+        } else if let Some(&cut) = breaks
+            .get(breaks.partition_point(|b| *b < after_vowel))
+            .filter(|cut| **cut <= pair[1])
+        {
+            cut - after_vowel
+        } else {
+            let accent = between.trim_start_matches('\u{301}');
+            let mut offset = between.len() - accent.len();
+            let mut letters = accent.chars();
+            if let Some(first) = letters.next() {
+                let second = letters.next();
+                if "йЙ".contains(first)
+                    || second.is_some_and(|c| {
+                        c == first || ("мнлрМНЛР".contains(first) && !"мнлрйьъМНЛРЙЬЪ".contains(c))
+                    })
+                {
+                    offset += first.len_utf8();
+                } else if matches!(second, Some('ь' | 'ъ' | 'Ь' | 'Ъ')) && letters.next().is_some()
+                {
+                    offset += first.len_utf8() + second.unwrap().len_utf8();
+                }
+            }
+            offset
+        };
+        let end = after_vowel + boundary;
+        spans.push(start..end);
+        start = end;
+    }
+    if !vowels.is_empty() {
+        spans.push(start..span.end);
+    }
+    spans
+}
+
 pub fn analyze(text: &str, stress: &stress::Analysis) -> Analysis {
     let mut out = Analysis::default();
     out.sections.push(Section {
@@ -422,6 +518,7 @@ pub fn analyze(text: &str, stress: &stress::Analysis) -> Analysis {
             index: raw.index,
             start: raw.span.start,
             section,
+            syllable_spans: syllable_spans(text, raw.span.clone(), &vowels),
             vowels,
             words: vec![],
             coverage: 0.0,
@@ -546,15 +643,27 @@ pub fn analyze(text: &str, stress: &stress::Analysis) -> Analysis {
 
 impl Analysis {
     pub fn line(&self, index: usize) -> Option<&Line> {
-        self.lines.iter().find(|line| line.index == index)
+        self.lines
+            .binary_search_by_key(&index, |line| line.index)
+            .ok()
+            .map(|i| &self.lines[i])
     }
-    pub fn model(
-        &self,
-        text: &str,
-        index: usize,
-        overrides: &[Override],
-    ) -> (Detection, Option<usize>) {
-        if let Some(item) = resolve(text, index, overrides) {
+    // Override anchors are validated on load and rebased on edit. The unnamed
+    // section and an initial heading can both start at byte zero.
+    pub fn row_model(&self, line: &Line, overrides: &[Override]) -> (Detection, Option<usize>) {
+        let section = &self.sections[line.section];
+        let local = overrides
+            .iter()
+            .rev()
+            .find(|o| o.scope == Scope::Line && o.start == line.start);
+        let setting = local.or_else(|| {
+            overrides.iter().rev().find(|o| {
+                o.scope == Scope::Section
+                    && o.start == section.start
+                    && o.guard.is_some() == (line.section != 0)
+            })
+        });
+        if let Some(item) = setting {
             return (
                 match item.choice {
                     Choice::Regular(m) => Detection::Regular(m),
@@ -564,17 +673,19 @@ impl Analysis {
                 item.feet,
             );
         }
+        (
+            if matches!(section.detected, Detection::Regular(_)) {
+                section.detected
+            } else {
+                line.detected
+            },
+            None,
+        )
+    }
+    pub fn model(&self, index: usize, overrides: &[Override]) -> (Detection, Option<usize>) {
         self.line(index)
             .map_or((Detection::Insufficient, None), |line| {
-                let section = self.sections[line.section].detected;
-                (
-                    if matches!(section, Detection::Regular(_)) {
-                        section
-                    } else {
-                        line.detected
-                    },
-                    None,
-                )
+                self.row_model(line, overrides)
             })
     }
 }
@@ -584,6 +695,49 @@ mod tests {
     use super::*;
     fn analyze(text: &str) -> Analysis {
         super::analyze(text, &stress::analyze(text, &[], None))
+    }
+    #[test]
+    fn display_syllables_preserve_text_and_vowel_offsets() {
+        let text = "[Куплет]\n«Ма́йка, в ёлках — винтиком!»\nПо-мо́ему, здесь дождь.";
+        let analysis = analyze(text);
+        let pieces = |line: &Line| {
+            line.syllable_spans
+                .iter()
+                .map(|span| &text[span.clone()])
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            pieces(&analysis.lines[0]),
+            ["«Ма́й", "ка,", " в ёл", "ках ", "— вин", "ти", "ком!»"]
+        );
+        for line in &analysis.lines {
+            assert_eq!(pieces(line).concat(), text.lines().nth(line.index).unwrap());
+            assert_eq!(line.vowels.len(), line.syllable_spans.len());
+            for (byte, span) in line.vowels.iter().zip(&line.syllable_spans) {
+                assert!(span.contains(byte));
+                assert_eq!(core::syllables(&text[span.clone()]), 1);
+            }
+        }
+    }
+    #[test]
+    fn russian_patterns_split_clusters_and_keep_written_accents() {
+        for (word, expected) in [
+            ("честных", vec!["чест", "ных"]),
+            ("ЧЕ́СТНЫХ", vec!["ЧЕ́СТ", "НЫХ"]),
+            ("подъезд", vec!["подъ", "езд"]),
+            ("бизнесмен", vec!["биз", "нес", "мен"]),
+            ("яма", vec!["я", "ма"]),
+        ] {
+            let analysis = analyze(word);
+            let line = &analysis.lines[0];
+            assert_eq!(
+                line.syllable_spans
+                    .iter()
+                    .map(|s| &word[s.clone()])
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
     }
     #[test]
     fn five_regular_patterns_and_feminine_endings() {

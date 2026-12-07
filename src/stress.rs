@@ -194,39 +194,136 @@ pub fn retain_valid(text: &str, marks: &mut Vec<Mark>) {
 /// Shift intact words across one edit; touching a word invalidates its mark.
 pub fn rebase(before: &str, after: &str, marks: &mut Vec<Mark>) {
     if before != after {
-        let mut prefix = before
-            .bytes()
-            .zip(after.bytes())
-            .take_while(|(a, b)| a == b)
-            .count();
-        while !before.is_char_boundary(prefix) || !after.is_char_boundary(prefix) {
-            prefix -= 1;
-        }
-        let mut suffix = before[prefix..]
-            .bytes()
-            .rev()
-            .zip(after[prefix..].bytes().rev())
-            .take_while(|(a, b)| a == b)
-            .count();
-        while !before.is_char_boundary(before.len() - suffix)
-            || !after.is_char_boundary(after.len() - suffix)
-        {
-            suffix -= 1;
-        }
-        let old_end = before.len() - suffix;
-        let new_end = after.len() - suffix;
-        marks.retain_mut(|mark| {
-            if mark.start + mark.word.len() <= prefix {
-                true
-            } else if mark.start >= old_end {
-                mark.start = mark.start - old_end + new_end;
-                true
-            } else {
-                false
-            }
-        });
+        let (old, new) = edit_ranges(before, after);
+        rebase_edit(old, new.end, marks);
     }
     retain_valid(after, marks);
+}
+
+fn edit_ranges(before: &str, after: &str) -> (Range<usize>, Range<usize>) {
+    let mut prefix = before
+        .bytes()
+        .zip(after.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    while !before.is_char_boundary(prefix) || !after.is_char_boundary(prefix) {
+        prefix -= 1;
+    }
+    let mut suffix = before[prefix..]
+        .bytes()
+        .rev()
+        .zip(after[prefix..].bytes().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    while !before.is_char_boundary(before.len() - suffix)
+        || !after.is_char_boundary(after.len() - suffix)
+    {
+        suffix -= 1;
+    }
+    (prefix..before.len() - suffix, prefix..after.len() - suffix)
+}
+
+fn rebase_edit(old: Range<usize>, new_end: usize, marks: &mut Vec<Mark>) {
+    marks.retain_mut(|mark| {
+        if mark.start + mark.word.len() <= old.start {
+            true
+        } else if mark.start >= old.end {
+            mark.start = mark.start - old.end + new_end;
+            true
+        } else {
+            false
+        }
+    });
+}
+
+pub struct ImportedPaste {
+    old: Range<usize>,
+    new_end: usize,
+    marks: Vec<Mark>,
+    removed_chars: Vec<usize>,
+}
+
+impl ImportedPaste {
+    pub fn cursor_index(&self, index: usize) -> usize {
+        index - self.removed_chars.partition_point(|&at| at < index)
+    }
+
+    pub fn apply(self, text: &str, marks: &mut Vec<Mark>) {
+        rebase_edit(self.old, self.new_end, marks);
+        marks.retain(|mark| {
+            self.marks
+                .binary_search_by_key(&mark.start, |imported| imported.start)
+                .is_err()
+        });
+        retain_valid(text, marks);
+        marks.extend(self.marks);
+    }
+}
+
+/// Convert unambiguous accents within a paste into ordinary stress marks.
+pub fn import_paste(
+    before: &str,
+    text: &mut String,
+    inserted: Option<Range<usize>>,
+) -> Option<ImportedPaste> {
+    // The paste position disambiguates edits beside identical words.
+    let exact = inserted.and_then(|new| {
+        text.get(new.clone())?;
+        let old_end = before.len().checked_sub(text.len() - new.end)?;
+        let old = new.start..old_end;
+        (before.get(old.clone()).is_some()
+            && text.get(..new.start) == before.get(..old.start)
+            && text.get(new.end..) == before.get(old.end..))
+        .then_some((old, new))
+    });
+    let (old, new) = exact.unwrap_or_else(|| edit_ranges(before, text));
+    if !text[new.clone()].contains('\u{301}') {
+        return None;
+    }
+
+    let mut plain = String::with_capacity(text.len());
+    let mut marks = Vec::new();
+    let mut removed_chars = Vec::new();
+    let mut cursor = 0;
+    let mut chars = 0;
+    for span in word_spans(text) {
+        if span.start >= new.end {
+            break;
+        }
+        let word = &text[span.clone()];
+        let mut accents = word.match_indices('\u{301}');
+        let Some((offset, accent)) = accents.next() else {
+            continue;
+        };
+        let at = span.start + offset;
+        let stem = &word[..offset];
+        if !new.contains(&at) || accents.next().is_some() || !stem.ends_with(is_vowel) {
+            continue;
+        }
+        let end = at + accent.len();
+        chars += text[cursor..at].chars().count();
+        removed_chars.push(chars);
+        chars += 1;
+        let start = plain.len() + span.start - cursor;
+        plain.push_str(&text[cursor..at]);
+        marks.push(Mark {
+            start,
+            word: clean(word),
+            vowel: Some(core::syllables(stem) - 1),
+        });
+        cursor = end;
+    }
+    if marks.is_empty() {
+        return None;
+    }
+    plain.push_str(&text[cursor..]);
+    *text = plain;
+    Some(ImportedPaste {
+        old,
+        new_end: new.end - removed_chars.len() * '\u{301}'.len_utf8(),
+        marks,
+        removed_chars,
+    })
 }
 
 pub fn accented(word: &str, vowel: usize) -> String {
@@ -355,6 +452,54 @@ mod tests {
         let changed = format!("{shifted}а");
         rebase(&shifted, &changed, &mut marks);
         assert!(marks.is_empty());
+    }
+
+    #[test]
+    fn pasted_lyrics_keep_their_stresses_after_markdown_formatting() {
+        let pasted = "Я не геро́й, я обры́в тишины́\\\n\
+Тень убежа́вшая с пра́здника сме́рти и войны́\\\n\
+Моя́ побе́да в том, что я про́сто дышу́\\\n\
+В том, что я бо́льше никого́ не прошу́\\\n\
+Нажа́ть на куро́к, преврати́ться в грани́т\\\n\
+Пусть меня́ прокляну́т, но пусть се́рдце стучи́т\\\n\
+Я дезерти́р, из а́да в никуда́\\\n\
+Где вме́сто сла́вы — го́рькая вода́";
+        let formatted = crate::formatter::format_paste(pasted, false).text;
+        let mut text = formatted.clone();
+        let imported = import_paste("", &mut text, Some(0..formatted.len())).unwrap();
+        assert_eq!(text, clean(&formatted));
+        assert!(!text.contains('\\'));
+        assert_eq!(
+            imported.cursor_index(formatted.chars().count()),
+            text.chars().count()
+        );
+        let mut marks = Vec::new();
+        imported.apply(&text, &mut marks);
+        assert_eq!(marks.len(), formatted.matches('\u{301}').count());
+        assert_eq!(export(&text, &analyze(&text, &marks, None)), formatted);
+    }
+
+    #[test]
+    fn pasted_stress_keeps_existing_marks_on_identical_neighboring_words() {
+        let before = "замок и сосе́д";
+        let fragment = "за́мок ";
+        let mut text = format!("{fragment}{before}");
+        let mut marks = vec![Mark {
+            start: 0,
+            word: "замок".into(),
+            vowel: Some(1),
+        }];
+        let imported = import_paste(before, &mut text, Some(0..fragment.len())).unwrap();
+        assert_eq!(text, "замок замок и сосе́д");
+        assert_eq!(
+            imported.cursor_index(fragment.chars().count()),
+            "замок ".chars().count()
+        );
+        imported.apply(&text, &mut marks);
+        assert_eq!(
+            export(&text, &analyze(&text, &marks, None)),
+            "за́мок замо́к и сосе́д"
+        );
     }
     #[test]
     fn copied_ranges_keep_word_stress_and_only_selected_characters() {

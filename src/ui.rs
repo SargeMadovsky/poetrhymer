@@ -1,3 +1,5 @@
+mod meter_grid;
+
 use std::{
     collections::BTreeSet,
     ops::Range,
@@ -17,9 +19,18 @@ const SAMPLE: &str = "[Куплет 1]\n«Где ты был, Семён Пет�
 const FORMAT_DRAFT: &str = "# «Тракторист Семён Петров»\n\n**Куплет 1**\nНа рассвете над **полями**  \nИ выходит вместе с *нами*\\\n\n***Припев***\nПой!\n";
 const FORMATTED_DRAFT: &str =
     "[Куплет 1]\nНа рассвете над полями\nИ выходит вместе с нами\n\n[Припев]\nПой!\n";
-const ACCENT: Color32 = Color32::from_rgb(238, 185, 104);
-const MUTED: Color32 = Color32::from_rgb(142, 156, 176);
-const INK: Color32 = Color32::from_rgb(222, 230, 241);
+const ACCENT: Color32 = Color32::from_rgb(236, 188, 129);
+const MUTED: Color32 = Color32::from_rgb(165, 178, 177);
+const INK: Color32 = Color32::from_rgb(235, 235, 227);
+const CANVAS: Color32 = Color32::from_rgb(23, 29, 32);
+const PANEL: Color32 = Color32::from_rgb(30, 38, 41);
+const SURFACE: Color32 = Color32::from_rgb(40, 49, 51);
+const RULE: Color32 = Color32::from_rgb(61, 72, 73);
+
+fn verse_font(size: f32) -> FontId {
+    FontId::new(size, egui::FontFamily::Name("verse".into()))
+}
+
 const RHYMES_WEBSITE: &str = "https://rifmovnik.ru/";
 const RHYMES_DOWNLOAD: &str = "https://rifmovnik.ru/files/3/rhymes-3.7-setup.exe";
 
@@ -51,6 +62,13 @@ enum RestartState {
     Waiting(restart::Pending),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditorTab {
+    Format,
+    Stress,
+    Meter,
+}
+
 pub struct PoetApp {
     find: crate::find::DocumentFind,
     history: Option<history::History>,
@@ -63,12 +81,12 @@ pub struct PoetApp {
     history_entries: Vec<history::Summary>,
     history_selected: Option<String>,
     history_preview: Option<DocumentState>,
-    meter_mode: bool,
+    editor_tab: EditorTab,
     meter_scope: meter::Scope,
+    meter_symbols: bool,
     meter_line: Option<usize>,
     meter_overrides: Vec<meter::Override>,
     meter_analysis: Option<Arc<meter::Analysis>>,
-    stress_mode: bool,
     stress_marks: Vec<stress::Mark>,
     stress_text: String,
     stress_analysis: Option<Arc<stress::Analysis>>,
@@ -217,12 +235,18 @@ impl PoetApp {
             saved_text: Some(session.text.clone()),
             saved_title: session.document_title.clone(),
             document_title: session.document_title,
-            meter_mode: session.meter_mode,
+            editor_tab: if session.meter_mode {
+                EditorTab::Meter
+            } else if session.stress_mode {
+                EditorTab::Stress
+            } else {
+                EditorTab::Format
+            },
             meter_scope: meter::Scope::Section,
+            meter_symbols: false,
             meter_line: None,
             meter_overrides: session.meter_overrides,
             meter_analysis: None,
-            stress_mode: session.stress_mode,
             stress_marks: session.stress_marks,
             stress_text: session.text.clone(),
             stress_analysis: None,
@@ -399,8 +423,7 @@ impl PoetApp {
                     choice: meter::Choice::Regular(meter::Meter::Iamb),
                     feet: Some(2),
                 });
-                self.stress_mode = true;
-                self.meter_mode = true;
+                self.editor_tab = EditorTab::Meter;
                 self.compact_rhymes = true;
                 self.undo = vec![self.snapshot()];
                 self.redo = vec![self.snapshot()];
@@ -602,8 +625,8 @@ impl PoetApp {
             file_path: self.file_path.clone(),
             compact_rhymes: self.compact_rhymes,
             stress_marks: self.stress_marks.clone(),
-            stress_mode: self.stress_mode,
-            meter_mode: self.meter_mode,
+            stress_mode: self.editor_tab == EditorTab::Stress,
+            meter_mode: self.editor_tab == EditorTab::Meter,
             meter_overrides: self.meter_overrides.clone(),
         }
     }
@@ -1079,7 +1102,15 @@ impl PoetApp {
     }
 
     fn after_document_change(&mut self, reason: &str) {
-        stress::rebase(&self.stress_text, &self.text, &mut self.stress_marks);
+        self.after_document_edit(reason, None);
+    }
+
+    fn after_document_edit(&mut self, reason: &str, imported: Option<stress::ImportedPaste>) {
+        if let Some(imported) = imported {
+            imported.apply(&self.text, &mut self.stress_marks);
+        } else {
+            stress::rebase(&self.stress_text, &self.text, &mut self.stress_marks);
+        }
         meter::rebase(&self.stress_text, &self.text, &mut self.meter_overrides);
         self.stress_text = self.text.clone();
         self.stress_selected = None;
@@ -1364,8 +1395,7 @@ impl PoetApp {
                     ui.add_space(12.0);
                     ui.label(
                         RichText::new("poetrhymer")
-                            .size(24.0)
-                            .strong()
+                            .font(verse_font(28.0))
                             .color(ACCENT),
                     );
                     ui.add_space(18.0);
@@ -1413,7 +1443,14 @@ impl PoetApp {
                                 history.catalogue();
                             }
                         }
-                        if ui.button("Сохранить").on_hover_text("Ctrl+S").clicked() {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("Сохранить").color(CANVAS))
+                                    .fill(ACCENT),
+                            )
+                            .on_hover_text("Ctrl+S")
+                            .clicked()
+                        {
                             self.save(false);
                         }
                         if ui.button("Открыть").on_hover_text("Ctrl+O").clicked() {
@@ -1436,9 +1473,10 @@ impl PoetApp {
         egui::SidePanel::left("outline")
             .default_width(175.0)
             .width_range(150.0..=250.0)
+            .frame(egui::Frame::new().fill(PANEL).inner_margin(12))
             .show(ctx, |ui| {
                 ui.add_space(20.0);
-                ui.label(RichText::new("СТРУКТУРА").size(11.0).strong().color(MUTED));
+                ui.label(RichText::new("Структура").size(17.0).strong().color(MUTED));
                 ui.add_space(14.0);
                 let lines = core::parse_lines(&self.text);
                 let sections: Vec<_> = lines
@@ -1479,9 +1517,10 @@ impl PoetApp {
     }
 
     fn rhyme_panel(&mut self, ctx: &egui::Context) {
-        egui::SidePanel::right("rhymes").default_width(335.0).width_range(290.0..=460.0).show(ctx, |ui| {
+        egui::SidePanel::right("rhymes").default_width(335.0).width_range(290.0..=460.0).frame(egui::Frame::new().fill(PANEL).inner_margin(16)).show(ctx, |ui| {
             ui.add_space(18.0);
-            ui.label(RichText::new("Рифмы").size(24.0).strong());
+            ui.label(RichText::new("Рифмы").font(verse_font(25.0)));
+            ui.separator();
             ui.add_space(6.0);
             let Some(selection) = &self.selection else {
                 ui.add_space(32.0);
@@ -1490,9 +1529,11 @@ impl PoetApp {
                     if ui.button("Подключить словарь").clicked() { self.show_dictionary = true; }
                     return;
                 }
-                ui.label(RichText::new("Начните с последнего слова").size(18.0).color(ACCENT));
-                ui.add_space(10.0);
-                ui.label("Нажмите на подсвеченное слово в конце строки. Здесь появятся варианты замены.");
+                egui::Frame::new().fill(SURFACE).corner_radius(8).inner_margin(14).show(ui, |ui| {
+                    ui.label(RichText::new("Подобрать рифму").size(17.0).color(INK));
+                    ui.add_space(3.0);
+                    ui.label(RichText::new("Нажмите на последнее слово строки, чтобы увидеть варианты замены.").color(MUTED));
+                });
                 return;
             };
             ui.horizontal(|ui| {
@@ -1742,7 +1783,7 @@ impl PoetApp {
         self.stress_analysis = None;
         self.meter_analysis = None;
         self.stress_loading = false;
-        self.stress_due = (self.stress_mode || self.meter_mode)
+        self.stress_due = (self.editor_tab != EditorTab::Format)
             .then(|| Instant::now() + Duration::from_millis(80));
     }
 
@@ -1891,7 +1932,10 @@ impl PoetApp {
     }
 
     fn stress_window(&mut self, ctx: &egui::Context) {
-        let Some(start) = self.stress_selected.filter(|_| self.stress_mode) else {
+        let Some(start) = self
+            .stress_selected
+            .filter(|_| self.editor_tab != EditorTab::Format)
+        else {
             return;
         };
         if self.pending_action.is_some() {
@@ -2081,16 +2125,14 @@ impl PoetApp {
             if !stress::needs_mark(&self.text[word.clone()]) {
                 return;
             }
-            self.stress_mode = true;
             self.stress_selected = Some(word.start);
             self.stress_popup_pos = ctx.screen_rect().center() - egui::vec2(150.0, 80.0);
             self.stress_focus = true;
-            self.navigate_to(byte);
             self.autosave_due = Some(Instant::now() + Duration::from_millis(800));
         }
     }
 
-    fn meter_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn meter_panel(&mut self, ui: &mut egui::Ui) {
         let Some(analysis) = self.meter_analysis.clone() else {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -2104,13 +2146,13 @@ impl PoetApp {
                 analysis
                     .line(index)
                     .or_else(|| analysis.lines.iter().find(|line| line.index >= index))
+                    .or_else(|| analysis.lines.last())
             })
             .or_else(|| analysis.lines.first())
         else {
             ui.label("Добавьте стихотворные строки для анализа размера.");
             return;
         };
-        let section = &analysis.sections[line.section];
         let own = meter::anchor(&self.text, line.index, self.meter_scope)
             .and_then(|(start, guard)| {
                 self.meter_overrides.iter().find(|item| {
@@ -2170,7 +2212,19 @@ impl PoetApp {
         if (choice, feet) != old {
             self.set_meter_override(line.index, choice, feet);
         }
-        let (detected, feet) = analysis.model(&self.text, line.index, &self.meter_overrides);
+        egui::CollapsingHeader::new(format!("Разбор строки {}", line.index + 1))
+            .id_salt("meter_line_details")
+            .show(ui, |ui| self.meter_line_details(ui, &analysis, line));
+    }
+
+    fn meter_line_details(
+        &mut self,
+        ui: &mut egui::Ui,
+        analysis: &meter::Analysis,
+        line: &meter::Line,
+    ) {
+        let section = &analysis.sections[line.section];
+        let (detected, feet) = analysis.row_model(line, &self.meter_overrides);
         let manual = meter::resolve(&self.text, line.index, &self.meter_overrides);
         let provenance = manual.map_or(
             if matches!(section.detected, meter::Detection::Regular(_)) {
@@ -2232,115 +2286,25 @@ impl PoetApp {
         } else {
             ui.label(RichText::new(format!("{} · {}", detected.name(), provenance)).color(ACCENT));
         }
-        let fallback = line.candidates.first();
-        if let Some(fit) = selected.as_ref().or(fallback) {
-            egui::ScrollArea::horizontal()
-                .id_salt("meter_scansion")
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.add_sized([60.0, 24.0], egui::Label::new("Факт:"));
-                        for (i, byte) in line.vowels.iter().enumerate() {
-                            let uncertain = fit.uncertain[i] || fit.actual[i].is_none();
-                            let symbol = if uncertain {
-                                "?"
-                            } else if fit.actual[i] == Some(true) {
-                                "—"
-                            } else {
-                                "∪"
-                            };
-                            let color = if uncertain {
-                                MUTED
-                            } else if selected.is_some() && fit.extra.contains(&i) {
-                                Color32::LIGHT_RED
-                            } else if selected.is_some() && fit.missing.contains(&i) {
-                                ACCENT
-                            } else {
-                                INK
-                            };
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(symbol).monospace().size(16.0).color(color),
-                                    )
-                                    .frame(false)
-                                    .min_size(egui::vec2(24.0, 24.0)),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(format!("Слог {} — выбрать ударение слова", i + 1))
-                                .clicked()
-                            {
-                                self.inspect_meter_syllable(*byte, ctx);
-                            }
-                        }
-                    });
-                    if selected.is_some() {
-                        ui.horizontal(|ui| {
-                            ui.add_sized([60.0, 24.0], egui::Label::new("Схема:"));
-                            for strong in &fit.expected {
-                                ui.add_sized(
-                                    [24.0, 24.0],
-                                    egui::Label::new(
-                                        RichText::new(if *strong { "—" } else { "∪" })
-                                            .monospace()
-                                            .size(16.0)
-                                            .color(if *strong { ACCENT } else { MUTED }),
-                                    ),
-                                );
-                            }
-                        });
-                    }
-                });
-        }
-        ui.label(RichText::new("? — ударение не зафиксировано, включая контекстные односложные слова · нажмите слог для уточнения").small().color(MUTED));
         egui::CollapsingHeader::new("Другие модели").id_salt("meter_alternatives").show(ui,|ui| {
             ui.horizontal_wrapped(|ui| { for fit in &line.candidates {
                 let label=if line.coverage>=0.55 && line.anchors>=2 {format!("{} · {}%",fit.meter.name(),(fit.score*100.0).round())}else{fit.meter.name().into()};
                 if ui.button(label).on_hover_text("Сравнение с моделью для этой строки; нажмите, чтобы выбрать её для указанной области").clicked() {self.set_meter_override(line.index,meter::Choice::Regular(fit.meter),None);}
             }});
         });
-        egui::CollapsingHeader::new("Строки секции")
-            .id_salt("meter_section_lines")
-            .show(ui, |ui| {
-                for index in &section.lines {
-                    let item = &analysis.lines[*index];
-                    let (model, _) = analysis.model(&self.text, item.index, &self.meter_overrides);
-                    if ui
-                        .selectable_label(
-                            item.index == line.index,
-                            format!(
-                                "{} · {} · {} слогов",
-                                item.index + 1,
-                                model.name(),
-                                item.vowels.len()
-                            ),
-                        )
-                        .clicked()
-                    {
-                        self.meter_line = Some(item.index);
-                        self.navigate_to(item.start);
-                    }
-                }
-            });
     }
 
     fn editor(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(20, 27, 39))
-                    .inner_margin(28.0),
+                    .fill(CANVAS)
+                    .inner_margin(22.0),
             )
             .show(ctx, |ui| {
-                if self.meter_mode {
-                    egui::TopBottomPanel::bottom("verse_meter_panel").resizable(true).default_height(270.0).min_height(170.0).max_height(350.0)
-                        .frame(egui::Frame::new().fill(Color32::from_rgb(20,27,39)).inner_margin(egui::Margin::symmetric(0,8)))
-                        .show_separator_line(true).show_inside(ui,|ui| {
-                            egui::ScrollArea::vertical().id_salt("meter_panel_content").auto_shrink([false,false]).show(ui,|ui|self.meter_panel(ui,ctx));
-                        });
-                }
+                egui::Frame::new().fill(PANEL).corner_radius(8).inner_margin(6).show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("ВАШ ТЕКСТ").size(11.0).strong().color(MUTED));
-                    ui.add_space(8.0);
                     if ui.button("Найти").on_hover_text("Найти в тексте · Ctrl+F").clicked() {
                         self.find.show(ctx);
                     }
@@ -2352,34 +2316,39 @@ impl PoetApp {
                         .on_hover_text("Повторить отменённую правку · Ctrl+Y / Ctrl+Shift+Z").clicked() {
                         self.redo();
                     }
-                    ui.add_space(8.0);
-                    if ui.add(egui::Button::new("Форматировать").wrap_mode(egui::TextWrapMode::Extend)).on_hover_text("Убрать Markdown, вынести # название в верхнюю панель и оформить секции в [скобках]").clicked() {
+                    if self.editor_tab == EditorTab::Format && ui.button("Применить форматирование").on_hover_text("Убрать Markdown, извлечь название и оформить заголовки секций").clicked() {
                         self.format_document();
                     }
-                    if ui.selectable_label(self.stress_mode, "Ударения").on_hover_text("Показывать ударения в стихотворении; нажмите на гласную, чтобы исправить").clicked() {
-                        self.stress_mode = !self.stress_mode;
-                        self.stress_selected = None;
-                        self.schedule_stress();
-                        self.autosave_due = Some(Instant::now() + Duration::from_millis(800));
-                    }
-                    if ui.selectable_label(self.meter_mode,"Размер").on_hover_text("Анализ размера выбранной строки и секции").clicked() {
-                        self.meter_mode=!self.meter_mode;
-                        self.schedule_stress();
-                        self.autosave_due=Some(Instant::now()+Duration::from_millis(800));
-                    }
-                    if self.stress_mode && ui.add_enabled(self.stress_analysis.is_some(), egui::Button::new("Скопировать с ударениями").wrap_mode(egui::TextWrapMode::Extend)).on_hover_text("Копирует выделенный фрагмент, а без выделения — весь текст. В редакторе также работает Ctrl+C.").clicked() { self.copy_stress(ctx); }
-                    if !self.stress_mode && !self.meter_mode && ui.available_rect_before_wrap().width() > 300.0 {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(RichText::new("Последние слова — точки для новых рифм").size(12.0).color(MUTED));
-                        });
+                    if self.editor_tab == EditorTab::Stress && ui.add_enabled(self.stress_analysis.is_some(), egui::Button::new("Скопировать с ударениями")).on_hover_text("Скопировать выделенный фрагмент или весь текст").clicked() {
+                        self.copy_stress(ctx);
                     }
                 });
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for (tab, title) in [(EditorTab::Format,"Форматирование"), (EditorTab::Stress,"Ударения"), (EditorTab::Meter,"Размер")] {
+                        let active = self.editor_tab == tab;
+                        let button = egui::Button::new(RichText::new(title).size(16.0).color(if active { ACCENT } else { INK }))
+                            .selected(active).fill(if active { SURFACE } else { CANVAS }).stroke(Stroke::NONE).min_size(egui::vec2(84.0, 36.0));
+                        let response = ui.add(button);
+                        if active {
+                            ui.painter().hline(response.rect.x_range(), response.rect.bottom()-1.0, Stroke::new(2.0_f32, ACCENT));
+                        }
+                        if response.clicked() && !active {
+                            self.editor_tab = tab;
+                            self.stress_selected = None;
+                            self.schedule_stress();
+                            self.autosave_due = Some(Instant::now() + Duration::from_millis(800));
+                        }
+                    }
+                });
+                ui.separator();
                 if self.find.open {
                     if let Some(offset) = self.find.bar(ui, &self.text, self.revision, self.poem_editor_id) {
                         self.requested_scroll = Some(core::byte_to_char(&self.text, offset));
                     }
                 }
-                if self.stress_mode {
+                if self.editor_tab == EditorTab::Stress {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("Подсвечены слова без выбранного ударения · клик по слову или Ctrl+Enter — варианты").small().color(MUTED));
                         if let Some(analysis) = &self.stress_analysis {
@@ -2388,20 +2357,19 @@ impl PoetApp {
                         } else { ui.spinner(); }
                     });
                 }
-                ui.add_space(24.0);
+                if self.editor_tab == EditorTab::Meter {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(&mut self.meter_symbols, false, "По слогам");
+                        ui.selectable_value(&mut self.meter_symbols, true, "Схема");
+                        ui.menu_button("Настройки размера", |ui| self.meter_panel(ui));
+                    });
+                    meter_grid::legend(ui);
+                }
+                ui.add_space(16.0);
                 let editor_id = ui.make_persistent_id("poem_text");
                 self.poem_editor_id = Some(editor_id);
                 if let Some(cursor) = self.requested_cursor.take() {
-                    {
-                        let mut state = egui::TextEdit::load_state(ctx, editor_id).unwrap_or_default();
-                        state
-                            .cursor
-                            .set_char_range(Some(egui::text::CCursorRange::one(
-                                egui::text::CCursor::new(cursor),
-                            )));
-                        state.store(ctx, editor_id);
-                    }
-                    ui.memory_mut(|memory| memory.request_focus(editor_id));
+                    focus_poem_cursor(ctx, editor_id, cursor);
                 }
                 let previous = self.snapshot();
                 if self.smoke_test && matches!(self.smoke_stage, 6 | 8 | 10) {
@@ -2423,18 +2391,20 @@ impl PoetApp {
                         FORMAT_DRAFT
                     } else if self.smoke_stage == 8 {
                         "\n# Бридж\nТихо\n"
-                    } else { "**тихими** " };
+                    } else { "**ти́хими** " };
                     ctx.input_mut(|input| input.events.push(egui::Event::Paste(draft.into())));
                     self.smoke_stage += 1;
                 }
                 let editor_focused = ui.memory(|memory| memory.has_focus(editor_id));
-                let copy_with_stress = self.stress_mode && editor_focused && self.pending_action.is_none()
+                let copy_with_stress = self.editor_tab == EditorTab::Stress && editor_focused && self.pending_action.is_none()
                     && ctx.input_mut(|input| {
                         let previous_len = input.events.len();
                         input.events.retain(|event| !matches!(event, egui::Event::Copy));
                         input.events.len() < previous_len
                     });
                 let mut pasted = false;
+                let mut pasted_accents = false;
+                let mut paste_bytes = None;
                 if editor_focused {
                     let range = egui::TextEdit::load_state(ctx, editor_id)
                         .and_then(|state| state.cursor.char_range())
@@ -2455,6 +2425,8 @@ impl PoetApp {
                                     formatter::FormattedPaste {text: formatter::format_inline(contents), title:None}
                                 } else { formatter::format_paste(contents, replaces_all && title.is_none()) };
                                 *contents = formatted.text;
+                                pasted_accents |= contents.contains('\u{301}');
+                                paste_bytes = (!pasted).then_some(contents.len());
                                 if formatted.title.is_some() { title = formatted.title; }
                                 pasted = true;
                             }
@@ -2466,22 +2438,29 @@ impl PoetApp {
                     .selection
                     .as_ref()
                     .map(|selection| selection.span.clone());
-                let stress_highlights = self.stress_analysis.clone().filter(|_| self.stress_mode);
+                let stress_highlights = self.stress_analysis.clone().filter(|_| self.editor_tab == EditorTab::Stress);
                 let analyzed_text = &self.stress_text;
                 let found = self.find.active();
+                let inline_meter = self.editor_tab == EditorTab::Meter;
                 let mut layouter = |ui: &egui::Ui, text: &str, wrap_width: f32| {
-                    let mut job = layout_poem(text, selected.as_ref());
+                    let mut job = layout_poem(text, selected.as_ref(), inline_meter);
+                    for part in &mut job.sections {
+                        if part.format.font_id.size == 21.0 { part.format.font_id = verse_font(21.0); }
+                    }
                     if text == analyzed_text { if let Some(analysis) = &stress_highlights { highlight_unresolved(&mut job, analysis); } }
                     if let Some(span) = found {
                         if text == previous.text { crate::find::highlight(&mut job, span); }
                     }
-                    job.wrap.max_width = wrap_width;
+                    job.wrap.max_width = if inline_meter { f32::INFINITY } else { wrap_width };
+                    compact_written_accents(&mut job);
                     ui.fonts(|fonts| fonts.layout_job(job))
                 };
                 let mut clicked_position = None;
                 let mut stress_hit = None;
                 let mut changed = false;
-                let scroll_output = egui::ScrollArea::vertical()
+                let editor_width = (ui.available_width() - 40.0).max(80.0);
+                let mut meter_hit = None;
+                let scroll_output = egui::ScrollArea::new([inline_meter, true])
                     .id_salt("poem_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -2490,13 +2469,25 @@ impl PoetApp {
                         let output = egui::TextEdit::multiline(&mut self.text)
                             .id(editor_id)
                             .font(FontId::proportional(21.0))
-                            .desired_width(f32::INFINITY)
+                            .desired_width(if inline_meter { editor_width } else { f32::INFINITY })
                             .desired_rows(22)
                             .frame(false)
                             .hint_text("[Куплет 1]\nНачните писать или вставьте заготовку…")
                             .layouter(&mut layouter)
                             .show(ui);
-                        if self.stress_mode && !output.response.changed() {
+                        for row in &output.galley.rows {
+                            if !ui.clip_rect().intersects(row.rect.translate(output.galley_pos.to_vec2())) { continue; }
+                            for pair in row.glyphs.windows(2) {
+                                if pair[1].chr == '\u{301}' && stress::is_vowel(pair[0].chr) {
+                                    let vowel = &pair[0];
+                                    let x = output.galley_pos.x + vowel.pos.x + vowel.advance_width * 0.55;
+                                    let y = output.galley_pos.y + vowel.pos.y - vowel.font_ascent + 3.0;
+                                    let color = output.galley.job.sections[vowel.section_index as usize].format.color;
+                                    ui.painter().line_segment([egui::pos2(x-1.2,y),egui::pos2(x+1.8,y-3.0)], Stroke::new(1.4_f32,color));
+                                }
+                            }
+                        }
+                        if self.editor_tab == EditorTab::Stress && !output.response.changed() {
                             if let Some(analysis) = &self.stress_analysis {
                                 stress_hit = paint_stresses(ui, &output.galley, output.galley_pos, &output.response, analysis);
                             }
@@ -2526,21 +2517,19 @@ impl PoetApp {
                         for row in &output.galley.rows {
                             if first_row {
                                 if let Some(number) = numbers.get(line).copied().flatten() {
-                                    let pos = egui::pos2(output.galley_pos.x - 16.0, output.galley_pos.y + row.rect.center().y);
-                                    ui.painter().text(pos, egui::Align2::RIGHT_CENTER, number.to_string(), FontId::proportional(12.0), MUTED);
+                                    let y = if inline_meter { row.rect.top() + 12.0 } else { row.rect.center().y };
+                                    let pos = egui::pos2(output.galley_pos.x - 16.0, output.galley_pos.y + y);
+                                    let number = if self.editor_tab == EditorTab::Meter { line + 1 } else { number };
+                                    let color = if self.editor_tab == EditorTab::Meter && self.meter_line == Some(line) { ACCENT } else { MUTED };
+                                    ui.painter().text(pos, egui::Align2::RIGHT_CENTER, number.to_string(), FontId::proportional(12.0), color);
                                 }
                             }
                             first_row = row.ends_with_newline;
                             if row.ends_with_newline { line += 1; }
                         }
-                        if self.meter_mode && !output.response.changed() {
+                        if self.editor_tab == EditorTab::Meter && !output.response.changed() {
                             if let Some(analysis)=&self.meter_analysis {
-                                if let Some(line)=self.meter_line.and_then(|index|analysis.line(index)).or_else(||analysis.lines.first()) {
-                                    if let (meter::Detection::Regular(model),feet)=analysis.model(&self.text,line.index,&self.meter_overrides) {
-                                        let fit=meter::fit(line,model,feet);
-                                        paint_meter_deviations(ui,&output.galley,output.galley_pos,line,&fit);
-                                    }
-                                }
+                                meter_hit = meter_grid::show(ui,&output.galley,output.galley_pos,&self.text,analysis,&self.meter_overrides,self.meter_symbols);
                             }
                         }
                         if let Some(cursor) = self.requested_scroll.take() {
@@ -2557,6 +2546,13 @@ impl PoetApp {
                         }
                         });
                     });
+                if let Some(hit) = meter_hit {
+                    self.meter_line = Some(hit.line);
+                    self.requested_cursor = Some(core::byte_to_char(&self.text, hit.byte));
+                    if hit.inspect_stress { self.inspect_meter_syllable(hit.byte, ctx); }
+                    clicked_position = None;
+                    ctx.request_repaint();
+                }
                 self.editor_scroll = scroll_output.state.offset.y;
                 if changed || self.document_title != previous.title {
                     let now = Instant::now();
@@ -2569,14 +2565,36 @@ impl PoetApp {
                         self.redo.clear();
                     }
                     self.last_typing = if pasted { None } else { Some(now) };
-                    self.after_document_change("Набор / вставка");
+                    let imported = if changed && pasted_accents {
+                        let mut state = egui::TextEdit::load_state(ctx, editor_id).unwrap_or_default();
+                        let range = state.cursor.char_range();
+                        let inserted = paste_bytes.zip(range).and_then(|(bytes, range)| {
+                            let end = core::char_to_byte(&self.text, range.primary.index);
+                            Some(end.checked_sub(bytes)?..end)
+                        });
+                        let imported = stress::import_paste(&self.stress_text, &mut self.text, inserted);
+                        if let Some(imported) = &imported {
+                            if let Some(mut range) = range {
+                                range.primary.index = imported.cursor_index(range.primary.index);
+                                range.secondary.index = imported.cursor_index(range.secondary.index);
+                                state.cursor.set_char_range(Some(range));
+                                state.store(ctx, editor_id);
+                            }
+                            clicked_position = clicked_position.map(|index| imported.cursor_index(index));
+                            ctx.request_repaint();
+                        }
+                        imported
+                    } else {
+                        None
+                    };
+                    self.after_document_edit("Набор / вставка", imported);
                 }
                 if copy_with_stress {
                     self.copy_stress(ctx);
                 }
                 if let Some(character) = clicked_position {
                     self.last_typing = None;
-                    if self.stress_mode {
+                    if self.editor_tab == EditorTab::Stress {
                         if let Some((start, _vowel, pos)) = stress_hit {
                             self.stress_popup_pos = pos;
                             self.stress_selected = Some(start);
@@ -2634,6 +2652,15 @@ impl PoetApp {
             }
             ui.add_space(12.0);
             ui.label(RichText::new("Источник словарных данных: Rhymes / Rifmovnik.ru. Исходные файлы остаются без изменений.").small().color(MUTED));
+            ui.collapsing("Лицензии словаря переносов", |ui| {
+                egui::ScrollArea::vertical().max_height(190.0).show(ui, |ui| {
+                    ui.label(concat!(include_str!("../assets/hyphenation/NOTICE.txt"), "\n",
+                        include_str!("../assets/hyphenation/LICENSE-MIT"), "\n",
+                        include_str!("../assets/hyphenation/LICENSE-fst"), "\n",
+                        include_str!("../assets/hyphenation/LICENSE-bincode"), "\n",
+                        include_str!("../assets/hyphenation/LPPL-1.3c.txt")));
+                });
+            });
         });
         self.show_dictionary = open;
     }
@@ -2834,9 +2861,10 @@ impl PoetApp {
             }
         } else if self.smoke_stage == 1 && !self.search_loading && self.search_due.is_none() {
             if std::env::args().any(|arg| arg == "--smoke-meter") {
-                self.replace_document("[Куплет 1]\nМой дя́дя са́мых че́стных пра́вил,\nКогда́ не в шу́тку занемо́г,\n[Припев]\nМа́ма ма́ма ма́ма ма́ма\n".into(),None);
-                self.meter_mode = true;
-                self.stress_mode = false;
+                let verse = "[Куплет 1]\nМой дя́дя са́мых че́стных пра́вил,\nКогда́ не в шу́тку занемо́г,\nОн уважа́ть себя́ заста́вил\nИ лу́чше вы́думать не мог.\n[Припев]\nМа́ма ма́ма ма́ма ма́ма\n";
+                self.replace_document(verse.into(), None);
+                self.meter_symbols = std::env::args().any(|arg| arg == "--smoke-meter-symbols");
+                self.editor_tab = EditorTab::Meter;
                 self.meter_line = Some(1);
                 self.navigate_to(self.text.find("Когда́").unwrap());
                 self.schedule_stress();
@@ -2845,7 +2873,7 @@ impl PoetApp {
             }
             if std::env::args().any(|arg| arg == "--smoke-stress-dictionary") {
                 self.replace_document("[Куплет 1]\nИ выходит вместе с нами\n".into(), None);
-                self.stress_mode = true;
+                self.editor_tab = EditorTab::Stress;
                 let start = self.text.find("выходит").unwrap();
                 let analysis = stress::analyze(&self.text, &[], self.lexicon.as_deref());
                 if analysis
@@ -2871,7 +2899,7 @@ impl PoetApp {
             }
             if std::env::args().any(|arg| arg == "--smoke-stress") {
                 self.replace_document("[Куплет 1]\nСтарый замок на горе,\nЁжик прячется в траве.\nФыжобряк тихонько дышит,\nОблачённый ветром слышит.\n".into(), None);
-                self.stress_mode = true;
+                self.editor_tab = EditorTab::Stress;
                 self.schedule_stress();
                 self.smoke_stage = 18;
                 return;
@@ -2972,7 +3000,7 @@ impl PoetApp {
         } else if self.smoke_stage == 21 && self.meter_analysis.is_some() {
             let analysis = self.meter_analysis.clone().unwrap();
             if analysis.line(1).unwrap().detected != meter::Detection::Regular(meter::Meter::Iamb)
-                || analysis.line(4).unwrap().detected
+                || analysis.line(6).unwrap().detected
                     != meter::Detection::Regular(meter::Meter::Trochee)
             {
                 finish(ctx, Err("meter auto classification mismatch".into()));
@@ -2983,14 +3011,14 @@ impl PoetApp {
             self.set_meter_override(2, meter::Choice::Regular(meter::Meter::Amphibrach), Some(3));
             self.meter_scope = meter::Scope::Line;
             self.set_meter_override(2, meter::Choice::Regular(meter::Meter::Iamb), Some(4));
-            if analysis.model(&self.text, 2, &self.meter_overrides).0
+            if analysis.model(2, &self.meter_overrides).0
                 != meter::Detection::Regular(meter::Meter::Iamb)
             {
                 finish(ctx, Err("line override did not take priority".into()));
                 return;
             }
             self.undo();
-            if analysis.model(&self.text, 2, &self.meter_overrides).0
+            if analysis.model(2, &self.meter_overrides).0
                 != meter::Detection::Regular(meter::Meter::Amphibrach)
             {
                 finish(ctx, Err("meter undo did not restore section model".into()));
@@ -3018,6 +3046,7 @@ impl PoetApp {
                 self.stress_analysis.as_deref().unwrap(),
             )));
             self.meter_line = Some(2);
+            self.requested_scroll = Some(0);
             self.set_status(
                 "Проверено: размер, секции, приоритет строки, отмена/повтор и восстановление.",
                 false,
@@ -3405,6 +3434,35 @@ impl PoetApp {
                 finish(ctx, Err("inline paste was treated as a section".into()));
                 return;
             }
+            let expected = stress::Mark {
+                start: self.text.find("тихими").unwrap(),
+                word: "тихими".into(),
+                vowel: Some(0),
+            };
+            let caret = self
+                .poem_editor_id
+                .and_then(|id| egui::TextEdit::load_state(ctx, id))
+                .and_then(|state| state.cursor.char_range())
+                .map(|range| core::char_to_byte(&self.text, range.primary.index));
+            if self.stress_marks.as_slice() != [expected.clone()]
+                || caret != self.text.find("полями")
+            {
+                finish(
+                    ctx,
+                    Err("accented paste lost stress or moved the caret".into()),
+                );
+                return;
+            }
+            self.undo();
+            if self.text != FORMATTED_DRAFT || !self.stress_marks.is_empty() {
+                finish(ctx, Err("accented paste undo mismatch".into()));
+                return;
+            }
+            self.redo();
+            if self.stress_marks.as_slice() != [expected] {
+                finish(ctx, Err("accented paste redo lost the stress".into()));
+                return;
+            }
             self.undo();
             if self.text != FORMATTED_DRAFT {
                 finish(ctx, Err("inline paste undo mismatch".into()));
@@ -3426,7 +3484,7 @@ impl PoetApp {
             self.smoke_started = Instant::now();
             self.smoke_stage = 2;
         } else if self.smoke_stage == 2
-            && (!self.stress_mode || self.stress_analysis.is_some())
+            && (self.editor_tab != EditorTab::Stress || self.stress_analysis.is_some())
             && self.smoke_started.elapsed() > Duration::from_millis(400)
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
@@ -3496,11 +3554,11 @@ impl eframe::App for PoetApp {
                 .close(ctx, self.poem_editor_id, &self.text, self.revision);
         }
         let find_focused = self.find.focused(ctx);
-        let open_stress = self.stress_mode
+        let open_stress = self.editor_tab == EditorTab::Stress
             && !find_focused
             && self.pending_action.is_none()
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
-        if self.stress_mode
+        if self.editor_tab == EditorTab::Stress
             && self.stress_selected.is_some()
             && self.pending_action.is_none()
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
@@ -3657,53 +3715,15 @@ impl eframe::App for PoetApp {
     }
 }
 
-fn paint_meter_deviations(
-    ui: &egui::Ui,
-    galley: &egui::Galley,
-    origin: egui::Pos2,
-    line: &meter::Line,
-    fit: &meter::Fit,
-) {
-    let mut byte = 0;
-    for row in &galley.rows {
-        if !ui
-            .clip_rect()
-            .intersects(row.rect.translate(origin.to_vec2()))
-        {
-            byte += row
-                .glyphs
-                .iter()
-                .map(|glyph| glyph.chr.len_utf8())
-                .sum::<usize>()
-                + usize::from(row.ends_with_newline);
-            continue;
-        }
-        for glyph in &row.glyphs {
-            if let Ok(index) = line.vowels.binary_search(&byte) {
-                if !fit.uncertain[index] {
-                    let color = if fit.extra.contains(&index) {
-                        Some(Color32::LIGHT_RED)
-                    } else if fit.missing.contains(&index) {
-                        Some(ACCENT)
-                    } else {
-                        None
-                    };
-                    if let Some(color) = color {
-                        let y = origin.y + row.rect.bottom() - 2.0;
-                        ui.painter().line_segment(
-                            [
-                                egui::pos2(origin.x + glyph.pos.x, y),
-                                egui::pos2(origin.x + glyph.pos.x + glyph.advance_width, y),
-                            ],
-                            Stroke::new(2.0_f32, color),
-                        );
-                    }
-                }
-            }
-            byte += glyph.chr.len_utf8();
-        }
-        byte += usize::from(row.ends_with_newline);
-    }
+fn focus_poem_cursor(ctx: &egui::Context, id: egui::Id, index: usize) {
+    let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::one(
+            egui::text::CCursor::new(index),
+        )));
+    state.store(ctx, id);
+    ctx.memory_mut(|m| m.request_focus(id));
 }
 
 fn saved_anchor_stress(
@@ -3944,17 +3964,13 @@ fn outline_link(ui: &mut egui::Ui, title: &str, active: bool, line: usize) -> eg
             let visuals = ui.visuals_mut();
             visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
             visuals.widgets.inactive.bg_stroke = Stroke::NONE;
-            visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(45, 63, 84);
+            visuals.widgets.hovered.weak_bg_fill = SURFACE;
             visuals.widgets.hovered.bg_stroke =
                 Stroke::new(1.0_f32, Color32::from_rgb(113, 140, 171));
             visuals.widgets.active.weak_bg_fill = Color32::from_rgb(58, 77, 100);
             visuals.selection.bg_fill = Color32::from_rgb(64, 53, 40);
             visuals.selection.stroke = Stroke::NONE;
-            let text = RichText::new(title).color(if active {
-                ACCENT
-            } else {
-                Color32::from_rgb(174, 204, 234)
-            });
+            let text = RichText::new(title).color(if active { ACCENT } else { INK });
             let text = if active { text.strong() } else { text };
             ui.add_sized(
                 [ui.available_width(), 36.0],
@@ -3990,6 +4006,43 @@ fn outline_link(ui: &mut egui::Ui, title: &str, active: bool, line: usize) -> eg
     response
 }
 
+// Preserve every character for selection and editing. The accent itself is
+// painted over its vowel because egui lays combining glyphs out separately.
+fn compact_written_accents(job: &mut egui::text::LayoutJob) {
+    if !job.text.contains('\u{301}') {
+        return;
+    }
+    for section in std::mem::take(&mut job.sections) {
+        let mut start = section.byte_range.start;
+        for (relative, _) in job.text[section.byte_range.clone()].match_indices('\u{301}') {
+            let at = section.byte_range.start + relative;
+            if !job.text[..at]
+                .chars()
+                .next_back()
+                .is_some_and(stress::is_vowel)
+            {
+                continue;
+            }
+            if start < at {
+                let mut before = section.clone();
+                before.byte_range = start..at;
+                job.sections.push(before);
+            }
+            start = at + '\u{301}'.len_utf8();
+            let mut mark = section.clone();
+            mark.byte_range = at..start;
+            mark.format.font_id.size = 1.0;
+            mark.format.color = Color32::TRANSPARENT;
+            job.sections.push(mark);
+        }
+        if start < section.byte_range.end {
+            let mut tail = section;
+            tail.byte_range.start = start;
+            job.sections.push(tail);
+        }
+    }
+}
+
 fn configure_style(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
     let mut fonts = egui::FontDefinitions::default();
@@ -4002,19 +4055,41 @@ fn configure_style(ctx: &egui::Context) {
             .entry(egui::FontFamily::Proportional)
             .or_default()
             .insert(0, "segoe".into());
-        ctx.set_fonts(fonts);
     }
+    let mut verse = fonts.families[&egui::FontFamily::Proportional].clone();
+    if let Ok(bytes) = std::fs::read("C:/Windows/Fonts/georgia.ttf") {
+        fonts
+            .font_data
+            .insert("georgia".into(), egui::FontData::from_owned(bytes).into());
+        verse.insert(0, "georgia".into());
+    }
+    fonts
+        .families
+        .insert(egui::FontFamily::Name("verse".into()), verse);
+    ctx.set_fonts(fonts);
     let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = Color32::from_rgb(25, 34, 48);
-    visuals.window_fill = Color32::from_rgb(29, 39, 54);
-    visuals.extreme_bg_color = Color32::from_rgb(17, 24, 35);
-    visuals.faint_bg_color = Color32::from_rgb(33, 45, 62);
+    visuals.panel_fill = PANEL;
+    visuals.window_fill = PANEL;
+    visuals.extreme_bg_color = CANVAS;
+    visuals.faint_bg_color = SURFACE;
     visuals.override_text_color = Some(INK);
-    visuals.selection.bg_fill = Color32::from_rgb(75, 66, 52);
+    visuals.selection.bg_fill = Color32::from_rgb(69, 60, 49);
     visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(36, 47, 64);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(53, 65, 84);
-    visuals.widgets.active.bg_fill = Color32::from_rgb(67, 76, 94);
+    visuals.window_stroke = Stroke::new(1.0_f32, RULE);
+    visuals.window_corner_radius = 10.into();
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, RULE);
+    for (widget, fill) in [
+        (&mut visuals.widgets.inactive, SURFACE),
+        (&mut visuals.widgets.hovered, Color32::from_rgb(53, 66, 67)),
+        (&mut visuals.widgets.active, Color32::from_rgb(61, 76, 77)),
+        (&mut visuals.widgets.open, Color32::from_rgb(54, 67, 68)),
+    ] {
+        widget.bg_fill = fill;
+        widget.weak_bg_fill = fill;
+        widget.bg_stroke = Stroke::new(1.0_f32, RULE);
+        widget.corner_radius = 6.into();
+        widget.expansion = 0.0;
+    }
     ctx.set_visuals_of(egui::Theme::Dark, visuals);
     ctx.style_mut_of(egui::Theme::Dark, |style| {
         style.spacing.item_spacing = egui::vec2(8.0, 7.0);
@@ -4073,7 +4148,11 @@ fn highlight_unresolved(job: &mut egui::text::LayoutJob, analysis: &stress::Anal
     }
 }
 
-fn layout_poem(text: &str, selected: Option<&Range<usize>>) -> egui::text::LayoutJob {
+fn layout_poem(
+    text: &str,
+    selected: Option<&Range<usize>>,
+    inline_meter: bool,
+) -> egui::text::LayoutJob {
     let mut highlights = Vec::new();
     for line in core::parse_lines(text) {
         if line.section.is_some() {
@@ -4110,6 +4189,27 @@ fn layout_poem(text: &str, selected: Option<&Range<usize>>) -> egui::text::Layou
         at = span.end;
     }
     job.append(&text[at..], 0.0, normal);
+    if inline_meter {
+        let lines = core::parse_lines(text);
+        let mut i = 0;
+        for part in std::mem::take(&mut job.sections) {
+            let mut start = part.byte_range.start;
+            while start < part.byte_range.end {
+                while i + 1 < lines.len() && lines[i + 1].span.start <= start {
+                    i += 1;
+                }
+                let end = part.byte_range.end.min(lines[i].span.end + 1);
+                let mut piece = part.clone();
+                piece.byte_range = start..end;
+                if lines[i].syllables > 0 {
+                    piece.format.line_height = Some(meter_grid::VERSE_HEIGHT);
+                    piece.format.underline = Stroke::NONE;
+                }
+                job.sections.push(piece);
+                start = end;
+            }
+        }
+    }
     job
 }
 
@@ -4237,7 +4337,7 @@ mod navigation_tests {
     fn unresolved_highlights_preserve_unicode_and_cover_line_endings() {
         let text = "[Куплет]\nЗамок и Фыжобряк\nЁлочка дом\n";
         let analysis = stress::analyze(text, &[], None);
-        let mut job = layout_poem(text, None);
+        let mut job = layout_poem(text, None, false);
         highlight_unresolved(&mut job, &analysis);
         assert_eq!(job.text, text);
         let rebuilt: String = job
@@ -4289,7 +4389,7 @@ mod navigation_tests {
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         let mut layouter = |ui: &egui::Ui, text: &str, width: f32| {
-                            let mut job = layout_poem(text, None);
+                            let mut job = layout_poem(text, None, false);
                             job.wrap.max_width = width;
                             ui.fonts(|fonts| fonts.layout_job(job))
                         };

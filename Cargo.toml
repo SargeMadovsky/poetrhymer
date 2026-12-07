@@ -1,6 +1,6 @@
 [package]
 name = "poetrhymer"
-version = "0.3.9"
+version = "0.3.10"
 edition = "2021"
 default-run = "poetrhymer"
 description = "Локальный редактор стихов и песен"
@@ -22,6 +22,7 @@ hex = "0.4"
 semver = "1"
 self-replace = "1.5"
 tempfile = "3"
+hyphenation = "=0.8.4"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_UI_Shell", "Win32_System_Com", "Win32_Foundation"] }

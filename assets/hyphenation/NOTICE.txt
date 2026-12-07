@@ -1,0 +1,14 @@
+Russian hyphenation patterns
+Copyright (C) 1999–2003 Alexander I. Lebedev. LPPL 1.2 or later.
+Poetrhymer embeds the unmodified ru.standard.bincode distributed in the
+hyphenation 0.8.4 crate. It contains Russian TeX patterns and exceptions
+converted to the crate's binary dictionary format.
+
+Dictionary and conversion source:
+https://crates.io/crates/hyphenation/0.8.4
+Original TeX distribution:
+https://github.com/hyphenation/tex-hyphen/tree/49706f9cfa97f6ead26b473ec10d23d5a651318a
+License: https://www.latex-project.org/lppl/lppl-1-3c/
+
+hyphenation and hyphenation_commons are used under the MIT license.
+The following notices also cover fst and bincode.
