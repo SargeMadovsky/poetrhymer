@@ -412,8 +412,8 @@ fn search_rhymes_impl(
         if offset.is_multiple_of(256) && stop() {
             return vec![];
         }
-        let entry = &lexicon.entries[index];
-        let count = syllables(&entry.word);
+        let entry = lexicon.entries.at(index);
+        let count = syllables(entry.word);
         if filter.syllables.is_some_and(|expected| expected != count) {
             continue;
         }
@@ -458,10 +458,10 @@ fn search_rhymes_impl(
         .into_iter()
         .take(limit)
         .map(|(std::cmp::Reverse(score), syllables, _, index)| {
-            let entry = &lexicon.entries[index];
+            let entry = lexicon.entries.at(index);
             Candidate {
-                word: entry.word.clone(),
-                stressed: with_stress(&entry.word, entry.stress),
+                word: entry.word.to_owned(),
+                stressed: with_stress(entry.word, entry.stress),
                 syllables,
                 part_of_speech: entry.part_of_speech,
                 score,
@@ -565,17 +565,23 @@ mod tests {
         let started = std::time::Instant::now();
         let dir = tempfile::tempdir().unwrap();
         let cache = dir.path().join("index");
-        let load = || Lexicon::load_cached(std::path::Path::new("Rhymes 3"), Some(&cache)).unwrap();
+        let load =
+            || Lexicon::load_cached(std::path::Path::new("Rhymes 3"), Some(&cache), false).unwrap();
         let lexicon = load();
         println!(
             "Import and index: {:?}, cache {} bytes",
             started.elapsed(),
             cache.metadata().unwrap().len()
         );
-        drop(lexicon);
+        let original = lexicon;
         let started = std::time::Instant::now();
         let lexicon = load();
         println!("Warm import: {:?}", started.elapsed());
+        assert!(lexicon.cached);
+        assert_eq!(lexicon.entries.len(), 3_139_098);
+        assert!(original.entries == lexicon.entries);
+        assert_eq!(original.parts_of_speech(), lexicon.parts_of_speech());
+        drop(original);
         for anchor in [
             "спеша",
             "нами",
@@ -724,7 +730,7 @@ mod tests {
         .map(|(w, s)| Entry {
             word: w.into(),
             stress: s,
-            part_of_speech: "сущ.",
+            part_of_speech: "существительное",
         })
         .collect();
         let dictionary = Lexicon::from_entries(entries, "test fixture".into());

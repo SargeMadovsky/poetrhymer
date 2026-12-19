@@ -122,10 +122,10 @@ pub fn app_directory() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-fn data_root() -> PathBuf {
+fn storage_root() -> PathBuf {
     #[cfg(feature = "smoke")]
     if crate::smoke_test() {
-        return app_directory().join("tmp/smoke-test/data");
+        return app_directory().join("tmp/smoke-test");
     }
     #[cfg(test)]
     {
@@ -138,7 +138,11 @@ fn data_root() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(app_directory)
-        .join("Poetrhymer/data")
+        .join("Poetrhymer")
+}
+
+fn data_root() -> PathBuf {
+    storage_root().join("data")
 }
 
 struct Profile {
@@ -199,6 +203,11 @@ pub fn init_profile(restarting: bool) -> std::io::Result<()> {
 
 pub fn slot() -> u32 {
     PROFILE.get().map_or(0, |p| p.slot)
+}
+
+// All windows can reuse the same read-only dictionary snapshot.
+pub fn dictionary_cache() -> PathBuf {
+    storage_root().join("cache/rhymes-v2.cache")
 }
 
 pub fn data_directory() -> PathBuf {

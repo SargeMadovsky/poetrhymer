@@ -6,7 +6,6 @@ mod smoke;
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::{
-    collections::BTreeSet,
     ops::Range,
     path::PathBuf,
     sync::{mpsc, Arc},
@@ -393,7 +392,7 @@ impl PoetApp {
                 app.select_word(at);
             }
         }
-        app.load_dictionary(ctx);
+        app.load_dictionary(ctx, false);
         if !smoke_test {
             app.check_updates(ctx);
         }
@@ -469,7 +468,7 @@ impl PoetApp {
                     }
                     self.record_revision("Перезапуск после обновления");
                     self.schedule_stress();
-                    self.load_dictionary(ctx);
+                    self.load_dictionary(ctx, false);
                     if !self.smoke_test {
                         self.check_updates(ctx);
                     }
@@ -860,7 +859,7 @@ impl PoetApp {
             || self.document_title != self.saved_title
     }
 
-    fn load_dictionary(&mut self, ctx: &egui::Context) {
+    fn load_dictionary(&mut self, ctx: &egui::Context, refresh: bool) {
         self.dictionary_ticket += 1;
         self.dictionary_loading = true;
         self.dictionary_error = None;
@@ -870,24 +869,12 @@ impl PoetApp {
         self.invalidate_search();
         let folder = PathBuf::from(self.dictionary_folder.trim());
         let ticket = self.dictionary_ticket;
-        let cache = if self.smoke_test {
-            self._history_temp.as_ref().unwrap().path().join("index")
-        } else {
-            storage::data_directory().join("rhymes-index-v1.cache")
-        };
+        let cache = storage::dictionary_cache();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = Lexicon::load_cached(&folder, Some(&cache)).map(|lexicon| {
-                let parts = lexicon
-                    .entries
-                    .iter()
-                    .map(|entry| entry.part_of_speech)
-                    .filter(|part| !part.is_empty())
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect();
+            let result = Lexicon::load_cached(&folder, Some(&cache), refresh).map(|lexicon| {
+                let parts = lexicon.parts_of_speech();
                 (Arc::new(lexicon), parts)
             });
             let _ = tx.send(Background::Dictionary(ticket, result));
@@ -2715,7 +2702,7 @@ impl PoetApp {
                     let preferred = std::path::Path::new(self.dictionary_folder.trim());
                     if let Some(folder) = storage::find_dictionary_folder(preferred) {
                         self.dictionary_folder = folder.to_string_lossy().into_owned();
-                        self.load_dictionary(ctx);
+                        self.load_dictionary(ctx,false);
                     } else {
                         self.dictionary_error = Some("Файл rus_rhymes.dic не найден в обычных папках установки.".into());
                     }
@@ -2732,8 +2719,9 @@ impl PoetApp {
                         self.dictionary_folder = folder.to_string_lossy().into_owned();
                     }
                 }
-                if ui.add_enabled(!self.dictionary_loading, egui::Button::new("Подключить")).clicked() {
-                    self.load_dictionary(ctx);
+                if ui.add_enabled(!self.dictionary_loading, egui::Button::new("Подключить"))
+                    .on_hover_text("Прочитать словарь заново и обновить кэш").clicked() {
+                    self.load_dictionary(ctx,true);
                 }
             });
             ui.add_space(12.0);
@@ -2743,6 +2731,9 @@ impl PoetApp {
                 ui.colored_label(Color32::LIGHT_RED, error);
             } else if let Some(lexicon) = &self.lexicon {
                 ui.colored_label(Color32::from_rgb(127, 201, 173), format!("Подключено: {} словоформ", format_count(lexicon.entries.len())));
+                if lexicon.cached {
+                    ui.label(RichText::new("Загружено из кэша. Чтобы перечитать файл, нажмите «Подключить».").small().color(MUTED));
+                }
                 ui.label(RichText::new(&lexicon.source).small().color(MUTED));
             }
             ui.add_space(12.0);

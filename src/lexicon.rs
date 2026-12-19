@@ -7,57 +7,85 @@ use std::{collections::HashMap, fs, io::Read, path::Path};
 
 use encoding_rs::WINDOWS_1251;
 use flate2::read::ZlibDecoder;
-use sha2::{Digest, Sha256};
-
-type Index = (Vec<usize>, HashMap<String, Vec<usize>>);
-
-// The original .dic is still parsed and checked on every load. Cache only offsets
-// and normalized endings. Invalidate on content changes, corruption or format changes.
-fn read_index(path: &Path, key: &[u8], count: usize) -> Option<Index> {
-    let size = fs::metadata(path).ok()?.len();
-    if !(64..=192 * 1024 * 1024).contains(&size) {
-        return None;
-    }
-    let bytes = fs::read(path).ok()?;
-    let body = bytes.get(64..)?;
-    if bytes[..32] != *key || bytes[32..64] != Sha256::digest(body)[..] {
-        return None;
-    }
-    let (words, rhymes): Index = serde_json::from_slice(body).ok()?;
-    if words.len() != count
-        || words.iter().any(|&i| i >= count)
-        || rhymes.values().flatten().any(|&i| i >= count)
-    {
-        return None;
-    }
-    Some((words, rhymes))
-}
-
-fn save_index(path: &Path, key: &[u8], lexicon: &Lexicon) -> std::io::Result<()> {
-    use std::io::Write;
-    let body = serde_json::to_vec(&(&lexicon.word_index, &lexicon.rhyme_index))?;
-    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
-    file.write_all(key)?;
-    file.write_all(&Sha256::digest(&body))?;
-    file.write_all(&body)?;
-    file.persist(path)?;
-    Ok(())
-}
+mod cache;
 
 pub const RHYMES_FILE: &str = "rus_rhymes.dic";
 
 #[derive(Clone, Debug)]
-pub struct Entry {
-    pub word: String,
+pub struct Entry<S = String> {
+    pub word: S,
     /// Zero-based vowel index, not a UTF-8 byte offset.
     pub stress: usize,
     pub part_of_speech: &'static str,
 }
 
+// One contiguous UTF-8 buffer avoids millions of tiny heap allocations at startup.
+#[derive(Debug, Default, PartialEq)]
+pub struct Words {
+    text: String,
+    rows: Vec<Row>,
+    parts: u16,
+}
+
+#[derive(Debug, PartialEq)]
+struct Row {
+    end: u32,
+    stress: u16,
+    part: u8,
+}
+
+impl Words {
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn at(&self, i: usize) -> Entry<&str> {
+        let start = if i == 0 {
+            0
+        } else {
+            self.rows[i - 1].end as usize
+        };
+        let row = &self.rows[i];
+        Entry {
+            word: &self.text[start..row.end as usize],
+            stress: row.stress as usize,
+            part_of_speech: PARTS_OF_SPEECH
+                .get(row.part as usize)
+                .copied()
+                .unwrap_or(""),
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = Entry<&str>> {
+        (0..self.len()).map(|i| self.at(i))
+    }
+
+    fn push(
+        &mut self,
+        prefix: &str,
+        clause: &str,
+        stress: usize,
+        part: usize,
+    ) -> Result<(), String> {
+        self.text.push_str(prefix);
+        self.text.push_str(clause);
+        let end = u32::try_from(self.text.len()).map_err(|_| "Словарь превышает 4 ГиБ")?;
+        let stress = u16::try_from(stress).map_err(|_| "Слишком длинная основа слова")?;
+        self.parts |= 1 << part;
+        self.rows.push(Row {
+            end,
+            stress,
+            part: part as u8,
+        });
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 pub struct Lexicon {
-    pub entries: Vec<Entry>,
+    pub entries: Words,
     pub source: String,
+    pub cached: bool,
     word_index: Vec<usize>,
     rhyme_index: HashMap<String, Vec<usize>>,
 }
@@ -79,10 +107,33 @@ const MAX_EXPANDED: usize = 256 * 1024 * 1024;
 const MAX_ENTRIES: usize = 8_000_000;
 
 impl Lexicon {
-    /// Indexes contain entry offsets rather than copies of complete words.
+    #[cfg(test)]
     pub fn from_entries(entries: Vec<Entry>, source: String) -> Self {
+        let mut words = Words::default();
+        for entry in entries {
+            let part = PARTS_OF_SPEECH
+                .iter()
+                .position(|&p| p == entry.part_of_speech)
+                .unwrap_or(PARTS_OF_SPEECH.len());
+            words.push("", &entry.word, entry.stress, part).unwrap();
+        }
+        Self::index(words, source)
+    }
+
+    pub fn parts_of_speech(&self) -> Vec<String> {
+        let mut parts: Vec<_> = PARTS_OF_SPEECH
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.entries.parts & (1 << i) != 0)
+            .map(|(_, p)| (*p).to_owned())
+            .collect();
+        parts.sort_unstable();
+        parts
+    }
+
+    fn index(entries: Words, source: String) -> Self {
         let mut word_index: Vec<usize> = (0..entries.len()).collect();
-        word_index.sort_by_cached_key(|index| entries[*index].word.to_lowercase());
+        word_index.sort_by_cached_key(|index| entries.at(*index).word.to_lowercase());
         let mut rhyme_index: HashMap<String, Vec<usize>> = HashMap::new();
         for (index, entry) in entries.iter().enumerate() {
             if let Some((tail, _)) =
@@ -94,6 +145,7 @@ impl Lexicon {
         Self {
             entries,
             source,
+            cached: false,
             word_index,
             rhyme_index,
         }
@@ -101,7 +153,8 @@ impl Lexicon {
 
     pub fn stresses(&self, word: &str) -> Vec<usize> {
         let compare = |index: usize| {
-            self.entries[index]
+            self.entries
+                .at(index)
                 .word
                 .chars()
                 .flat_map(char::to_lowercase)
@@ -112,7 +165,7 @@ impl Lexicon {
             .partition_point(|index| compare(*index).is_lt());
         let mut stresses = Vec::new();
         for index in &self.word_index[start..] {
-            let entry = &self.entries[*index];
+            let entry = self.entries.at(*index);
             if !compare(*index).is_eq() {
                 break;
             }
@@ -127,12 +180,12 @@ impl Lexicon {
         self.rhyme_index.get(tail).map_or(&[], Vec::as_slice)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "smoke"))]
     pub fn load_rhymes(folder: &Path) -> Result<Self, String> {
-        Self::load_cached(folder, None)
+        Self::load_cached(folder, None, false)
     }
 
-    pub fn load_cached(folder: &Path, cache: Option<&Path>) -> Result<Self, String> {
+    pub fn load_cached(folder: &Path, cache: Option<&Path>, refresh: bool) -> Result<Self, String> {
         #[cfg(test)]
         let override_path =
             std::env::var_os("POETRHYMER_TEST_DICTIONARY").map(std::path::PathBuf::from);
@@ -143,17 +196,23 @@ impl Lexicon {
             folder
         };
         let path = folder.join(RHYMES_FILE);
-        let size = fs::metadata(&path)
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    format!("Файл {RHYMES_FILE} не найден в указанной папке.")
-                } else {
-                    format!("Не удалось открыть {}: {e}", path.display())
-                }
-            })?
-            .len();
-        if size > MAX_FILE as u64 {
+        let metadata = fs::metadata(&path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                format!("Файл {RHYMES_FILE} не найден в указанной папке.")
+            } else {
+                format!("Не удалось открыть {}: {e}", path.display())
+            }
+        })?;
+        if metadata.len() > MAX_FILE as u64 {
             return Err("Словарь слишком большой для этого прототипа".into());
+        }
+        let stamp = cache.and_then(|_| cache::stamp(&path, &metadata));
+        if !refresh {
+            if let Some((file, key)) = cache.zip(stamp) {
+                if let Some(lexicon) = cache::read(file, &key, &path) {
+                    return Ok(lexicon);
+                }
+            }
         }
         let bytes = fs::read(&path).map_err(|e| format!("Ошибка чтения словаря: {e}"))?;
         let (prefix_data, clause_blocks, expected_forms) = unpack_container(&bytes)?;
@@ -165,37 +224,32 @@ impl Lexicon {
                 entries.len()
             ));
         }
-        if entries.is_empty() {
+        if entries.rows.is_empty() {
             return Err("В словаре не найдено поддерживаемых словоформ".into());
         }
-        let source = format!(
-            "Rhymes 3 · прочитано {} словоформ, {} клаузул и {} общих списков. Источник: {}",
-            entries.len(),
-            clauses,
-            shared_lists,
-            path.display()
-        );
-        drop((prefix_data, clause_blocks, prefixes));
-        let key = Sha256::new()
-            .chain_update(b"Poetrhymer-rhymes-v1")
-            .chain_update(&bytes)
-            .finalize();
-        if let Some((word_index, rhyme_index)) =
-            cache.and_then(|path| read_index(path, &key, entries.len()))
-        {
-            return Ok(Self {
-                entries,
-                source,
-                word_index,
-                rhyme_index,
-            });
-        }
-        let lexicon = Self::from_entries(entries, source);
-        if let Some(path) = cache {
-            let _ = save_index(path, &key, &lexicon);
+        drop((prefix_data, clause_blocks, prefixes, bytes));
+        let source = description(&path, entries.len(), clauses, shared_lists);
+        let mut lexicon = Self::index(entries, source);
+        if let Some((file, key)) = cache.zip(stamp) {
+            // Never label a snapshot with the identity of a changing source.
+            if fs::metadata(&path)
+                .ok()
+                .and_then(|m| cache::stamp(&path, &m))
+                == Some(key)
+            {
+                if let Err(error) = cache::save(file, &key, &lexicon, clauses, shared_lists) {
+                    lexicon
+                        .source
+                        .push_str(&format!(" · Не удалось сохранить кэш: {error}"));
+                }
+            }
         }
         Ok(lexicon)
     }
+}
+
+fn description(path: &Path, count: usize, clauses: usize, shared: usize) -> String {
+    format!("Rhymes 3 · прочитано {count} словоформ, {clauses} клаузул и {shared} общих списков. Источник: {}",path.display())
 }
 
 fn u16_at(data: &[u8], pos: usize) -> Result<u16, String> {
@@ -386,12 +440,9 @@ struct CachedList {
     references: Vec<Reference>,
 }
 
-fn read_clauses(
-    blocks: &[Vec<u8>],
-    prefixes: &[String],
-) -> Result<(Vec<Entry>, usize, usize), String> {
+fn read_clauses(blocks: &[Vec<u8>], prefixes: &[String]) -> Result<(Words, usize, usize), String> {
     let prefix_stress: Vec<usize> = prefixes.iter().map(|p| crate::core::syllables(p)).collect();
-    let mut entries = Vec::new();
+    let mut entries = Words::default();
     let mut shared_lists = 0;
     let mut clauses = 0;
     for data in blocks {
@@ -467,11 +518,12 @@ fn read_clauses(
             recency.insert(0, slot);
             let list = cache[slot].as_ref().ok_or("Слот кэша не заполнен")?;
             for reference in &list.references {
-                entries.push(Entry {
-                    word: format!("{}{clause}", prefixes[reference.prefix]),
-                    stress: prefix_stress[reference.prefix],
-                    part_of_speech: PARTS_OF_SPEECH[reference.pos],
-                });
+                entries.push(
+                    &prefixes[reference.prefix],
+                    &clause,
+                    prefix_stress[reference.prefix],
+                    reference.pos,
+                )?;
             }
             clauses += 1;
         }
@@ -524,16 +576,16 @@ mod tests {
         let (entries, shared, clauses) = read_clauses(&[block], &prefixes).unwrap();
         assert_eq!(shared, 2);
         assert_eq!(clauses, 10);
-        assert_eq!(entries.last().unwrap().word, "кота");
-        assert_eq!(entries[2].word, "котик");
+        assert_eq!(entries.at(entries.len() - 1).word, "кота");
+        assert_eq!(entries.at(2).word, "котик");
 
         let mut block = Vec::new();
         append_record(&mut block, "от", 17, 2, None, &[(1, 0), (2, 4)]);
         append_record(&mut block, "ота", 17, 2, Some(6), &[]);
         let (entries, shared, _) = read_clauses(&[block], &prefixes).unwrap();
         assert_eq!(shared, 1);
-        assert_eq!(entries[2].part_of_speech, "существительное");
-        assert_eq!(entries[3].part_of_speech, "глагол");
+        assert_eq!(entries.at(2).part_of_speech, "существительное");
+        assert_eq!(entries.at(3).part_of_speech, "глагол");
     }
 
     #[test]
@@ -563,29 +615,118 @@ mod tests {
         assert!(front_string(&[31, b'a', 0], &mut 0, b"short").is_err());
     }
 
+    // A complete single-word container made from three uncompressed blocks.
+    fn write_fixture(folder: &Path, clause: &str) {
+        let mut header = vec![3, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0];
+        header.extend_from_slice(&1u32.to_le_bytes());
+        let prefixes = vec![0, 0, 0, 0, 1, 0, 0, 0, 0xe7, 0]; // з
+        let mut clauses = Vec::new();
+        append_record(&mut clauses, clause, 1, 1, None, &[(0, 0)]);
+        let blocks = [header, prefixes, clauses];
+        let mut data = vec![0; 20];
+        for block in &blocks {
+            data.extend_from_slice(block);
+        }
+        let footer = data.len() as u32 + 20;
+        data.extend_from_slice(&3u32.to_le_bytes());
+        for id in 0u16..4 {
+            data.extend_from_slice(&id.to_le_bytes());
+            data.extend_from_slice(&u16::from(id != 0).to_le_bytes());
+        }
+        data.extend_from_slice(&4u32.to_le_bytes());
+        for length in blocks.iter().map(|b| b.len() as u32).chain([20]) {
+            for _ in 0..2 {
+                data.extend_from_slice(&length.to_le_bytes());
+            }
+        }
+        let len = data.len() as u32;
+        data[..4].copy_from_slice(&[0x62, 0x1b, 0x93, 0x10]);
+        data[4..8].copy_from_slice(&len.to_le_bytes());
+        data[8..12].copy_from_slice(&(len - 20).to_le_bytes());
+        data[12..16].copy_from_slice(&footer.to_le_bytes());
+        fs::write(folder.join(RHYMES_FILE), data).unwrap();
+    }
+
     #[test]
-    fn cache_invalidates_on_dictionary_change_or_damage() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("test");
-        let lex = Lexicon::from_entries(
-            vec![Entry {
-                word: "ЗАМОК".into(),
-                stress: 1,
-                part_of_speech: "",
-            }],
-            String::new(),
+    fn warm_cache_uses_only_source_metadata_and_can_be_refreshed() {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
+        let cache = dir.join("index");
+        let source = dir.join(RHYMES_FILE);
+        write_fixture(dir, "амок");
+        let load = || Lexicon::load_cached(dir, Some(&cache), false).unwrap();
+        let first = load();
+        assert_eq!(first.stresses("замок"), vec![0]);
+        assert_eq!(first.parts_of_speech(), ["существительное"]);
+        #[cfg(windows)]
+        let lock = {
+            use std::os::windows::fs::OpenOptionsExt;
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&source)
+                .unwrap();
+            assert!(fs::read(&source).is_err());
+            file
+        };
+        let second = load();
+        assert!(second.cached);
+        assert_eq!(first.entries, second.entries);
+        assert_eq!(first.word_index, second.word_index);
+        assert_eq!(first.rhyme_index, second.rhyme_index);
+        #[cfg(windows)]
+        drop(lock);
+        assert!(
+            !Lexicon::load_cached(dir, Some(&cache), true)
+                .unwrap()
+                .cached
         );
-        save_index(&path, &[0; 32], &lex).unwrap();
+        fs::remove_file(source).unwrap();
+        assert!(Lexicon::load_cached(dir, Some(&cache), false).is_err());
+    }
+
+    #[test]
+    fn cache_rebuilds_on_change_damage_or_different_folder() {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
+        let cache = dir.join("index");
+        let load = || Lexicon::load_cached(dir, Some(&cache), false).unwrap();
+        write_fixture(dir, "амок");
+        load();
+        let valid = fs::read(&cache).unwrap();
+        for i in [0, 10, valid.len() - 1] {
+            let mut damaged = valid.clone();
+            damaged[i] ^= 1;
+            fs::write(&cache, damaged).unwrap();
+            assert_eq!(load().stresses("замок"), [0]);
+            assert!(load().cached);
+        }
+        fs::write(&cache, &valid[..60]).unwrap();
+        assert_eq!(load().stresses("замок"), [0]);
+        let other = tempfile::tempdir().unwrap();
+        write_fixture(other.path(), "акон");
         assert_eq!(
-            read_index(&path, &[0; 32], 1),
-            Some((lex.word_index.clone(), lex.rhyme_index.clone()))
+            Lexicon::load_cached(other.path(), Some(&cache), false)
+                .unwrap()
+                .stresses("закон"),
+            [0]
         );
-        assert!(read_index(&path, &[1; 32], 1).is_none());
-        assert!(read_index(&path, &[0; 32], 2).is_none());
-        let mut data = fs::read(&path).unwrap();
-        data.pop();
-        fs::write(&path, data).unwrap();
-        assert!(read_index(&path, &[0; 32], 1).is_none());
+        assert_eq!(load().stresses("замок"), [0]);
+        write_fixture(dir, "акон");
+        fs::File::options()
+            .write(true)
+            .open(dir.join(RHYMES_FILE))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000))
+            .unwrap();
+        assert_eq!(load().stresses("закон"), [0]);
+        write_fixture(dir, "еркало");
+        assert_eq!(load().stresses("зеркало"), [0]);
+        let blocked = dir.join("blocked");
+        fs::write(&blocked, b"file").unwrap();
+        let lex = Lexicon::load_cached(dir, Some(&blocked.join("cache")), false).unwrap();
+        assert_eq!(lex.stresses("зеркало"), [0]);
+        assert!(lex.source.contains("Не удалось сохранить кэш"));
     }
 
     #[test]
@@ -629,6 +770,6 @@ mod tests {
             .entries
             .iter()
             .all(|e| !e.word.chars().any(char::is_control)
-                && e.stress < crate::core::syllables(&e.word)));
+                && e.stress < crate::core::syllables(e.word)));
     }
 }

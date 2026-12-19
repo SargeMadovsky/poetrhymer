@@ -8,7 +8,7 @@ pub fn run() {
     let file = PathBuf::from(std::env::args_os().nth(2).expect("corpus path"));
     let data: Vec<(String, String)> =
         serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    let lex = Lexicon::load_cached(Path::new("Rhymes 3"), None).unwrap();
+    let lex = Lexicon::load_rhymes(Path::new("Rhymes 3")).unwrap();
     let mut results = String::from("model correct classified total\n");
     for model in meter::Meter::ALL {
         let (mut total, mut correct, mut classified) = (0, 0, 0);

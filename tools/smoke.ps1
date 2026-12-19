@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param(
     [string]$Dictionary = 'Rhymes 3',
-    [string[]]$Cases = @('files', 'rhymes-list@1', 'rhymes-compact@1.25', 'preview@1.5',
+    [string[]]$Cases = @('files', 'dictionary-cache', 'rhymes-list@1', 'rhymes-compact@1.25', 'preview@1.5',
         'formatter', 'stress', 'meter', 'navigation', 'stanzas', 'history', 'restart')
 )
 
@@ -10,6 +10,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $previousDictionary = $env:POETRHYMER_TEST_DICTIONARY
 $previousScale = $env:POETRHYMER_TEST_SCALE
+$testCache = $null
 Push-Location -LiteralPath $root
 try {
     $env:POETRHYMER_TEST_DICTIONARY = (Resolve-Path -LiteralPath $Dictionary).Path
@@ -20,6 +21,7 @@ try {
     if ($LASTEXITCODE) { throw 'Diagnostic build failed' }
     $out = Join-Path $root ('tmp\smoke-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $out | Out-Null
+    $testCache = Join-Path $out 'tmp\smoke-test\cache\rhymes-v2.cache'
     Write-Output $out
     $exe = Join-Path $out 'Poetrhymer.exe'
     Copy-Item -LiteralPath 'target\diagnostics\poetrhymer.exe' -Destination $exe
@@ -27,7 +29,7 @@ try {
     foreach ($case in $Cases) {
         if ($case -notmatch '^([a-z-]+)(?:@(1|1\.25|1\.5))?$') { throw "Invalid case $case" }
         $mode = $Matches[1]
-        if ($mode -notin @('files', 'rhymes-list', 'rhymes-compact', 'preview', 'formatter',
+        if ($mode -notin @('files', 'dictionary-cache', 'rhymes-list', 'rhymes-compact', 'preview', 'formatter',
                 'stress', 'stress-dictionary', 'meter', 'navigation', 'stanzas', 'history',
                 'restart', 'rhymes-syllables', 'updates')) { throw "Unknown mode $mode" }
         $env:POETRHYMER_TEST_SCALE = $Matches[2]
@@ -59,4 +61,8 @@ try {
     $env:POETRHYMER_TEST_SCALE = $previousScale
     $env:POETRHYMER_TEST_DICTIONARY = $previousDictionary
     Pop-Location
+    # Do not retain the local dictionary in the test reports directory.
+    if ($testCache -and (Test-Path -LiteralPath $testCache -PathType Leaf)) {
+        Remove-Item -LiteralPath $testCache -Force
+    }
 }

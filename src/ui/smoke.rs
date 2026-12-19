@@ -311,6 +311,8 @@ impl PoetApp {
                 Ok(()) => {
                     if std::env::args().any(|arg| arg == "--smoke-files") {
                         "PASS: opened/recovered file saving, save-as, repeated save and failed write handling".into()
+                    } else if std::env::args().any(|arg| arg == "--smoke-dictionary-cache") {
+                        "PASS: loaded complete cached dictionary on second launch, search and replace".into()
                     } else {
                         "PASS: import, search, replace, undo, redo, preview and screenshot".into()
                     }
@@ -489,6 +491,16 @@ impl PoetApp {
             }
             if std::env::args().any(|arg| arg == "--smoke-rhymes-list") {
                 self.chosen = None;
+            }
+            if std::env::args().any(|arg| arg == "--smoke-dictionary-cache") {
+                if !self.lexicon.as_ref().is_some_and(|lex| lex.cached) {
+                    finish(
+                        ctx,
+                        Err("expected warm dictionary after first launch".into()),
+                    );
+                    return;
+                }
+                self.show_dictionary = true;
             }
             if std::env::args().any(|arg| arg == "--smoke-updates") {
                 self.show_updates = true;
