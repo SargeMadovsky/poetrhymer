@@ -7,6 +7,42 @@ use std::{collections::HashMap, fs, io::Read, path::Path};
 
 use encoding_rs::WINDOWS_1251;
 use flate2::read::ZlibDecoder;
+use sha2::{Digest, Sha256};
+
+type Index = (Vec<usize>, HashMap<String, Vec<usize>>);
+
+// The original .dic is still parsed and checked on every load. Cache only offsets
+// and normalized endings. Invalidate on content changes, corruption or format changes.
+fn read_index(path: &Path, key: &[u8], count: usize) -> Option<Index> {
+    let size = fs::metadata(path).ok()?.len();
+    if !(64..=192 * 1024 * 1024).contains(&size) {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    let body = bytes.get(64..)?;
+    if bytes[..32] != *key || bytes[32..64] != Sha256::digest(body)[..] {
+        return None;
+    }
+    let (words, rhymes): Index = serde_json::from_slice(body).ok()?;
+    if words.len() != count
+        || words.iter().any(|&i| i >= count)
+        || rhymes.values().flatten().any(|&i| i >= count)
+    {
+        return None;
+    }
+    Some((words, rhymes))
+}
+
+fn save_index(path: &Path, key: &[u8], lexicon: &Lexicon) -> std::io::Result<()> {
+    use std::io::Write;
+    let body = serde_json::to_vec(&(&lexicon.word_index, &lexicon.rhyme_index))?;
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    file.write_all(key)?;
+    file.write_all(&Sha256::digest(&body))?;
+    file.write_all(&body)?;
+    file.persist(path)?;
+    Ok(())
+}
 
 pub const RHYMES_FILE: &str = "rus_rhymes.dic";
 
@@ -15,7 +51,7 @@ pub struct Entry {
     pub word: String,
     /// Zero-based vowel index, not a UTF-8 byte offset.
     pub stress: usize,
-    pub part_of_speech: String,
+    pub part_of_speech: &'static str,
 }
 
 #[derive(Debug)]
@@ -64,13 +100,20 @@ impl Lexicon {
     }
 
     pub fn stresses(&self, word: &str) -> Vec<usize> {
+        let compare = |index: usize| {
+            self.entries[index]
+                .word
+                .chars()
+                .flat_map(char::to_lowercase)
+                .cmp(word.chars())
+        };
         let start = self
             .word_index
-            .partition_point(|index| self.entries[*index].word.to_lowercase().as_str() < word);
+            .partition_point(|index| compare(*index).is_lt());
         let mut stresses = Vec::new();
         for index in &self.word_index[start..] {
             let entry = &self.entries[*index];
-            if entry.word.to_lowercase() != word {
+            if !compare(*index).is_eq() {
                 break;
             }
             if !stresses.contains(&entry.stress) {
@@ -84,7 +127,21 @@ impl Lexicon {
         self.rhyme_index.get(tail).map_or(&[], Vec::as_slice)
     }
 
+    #[cfg(test)]
     pub fn load_rhymes(folder: &Path) -> Result<Self, String> {
+        Self::load_cached(folder, None)
+    }
+
+    pub fn load_cached(folder: &Path, cache: Option<&Path>) -> Result<Self, String> {
+        #[cfg(test)]
+        let override_path =
+            std::env::var_os("POETRHYMER_TEST_DICTIONARY").map(std::path::PathBuf::from);
+        #[cfg(test)]
+        let folder = if folder == Path::new("Rhymes 3") {
+            override_path.as_deref().unwrap_or(folder)
+        } else {
+            folder
+        };
         let path = folder.join(RHYMES_FILE);
         let size = fs::metadata(&path)
             .map_err(|e| {
@@ -118,7 +175,26 @@ impl Lexicon {
             shared_lists,
             path.display()
         );
-        Ok(Self::from_entries(entries, source))
+        drop((prefix_data, clause_blocks, prefixes));
+        let key = Sha256::new()
+            .chain_update(b"Poetrhymer-rhymes-v1")
+            .chain_update(&bytes)
+            .finalize();
+        if let Some((word_index, rhyme_index)) =
+            cache.and_then(|path| read_index(path, &key, entries.len()))
+        {
+            return Ok(Self {
+                entries,
+                source,
+                word_index,
+                rhyme_index,
+            });
+        }
+        let lexicon = Self::from_entries(entries, source);
+        if let Some(path) = cache {
+            let _ = save_index(path, &key, &lexicon);
+        }
+        Ok(lexicon)
     }
 }
 
@@ -299,12 +375,6 @@ fn read_prefixes(data: &[u8]) -> Result<Vec<String>, String> {
     Ok(prefixes)
 }
 
-fn vowel_count(text: &str) -> usize {
-    text.chars()
-        .filter(|c| "аеёиоуыэюяАЕЁИОУЫЭЮЯ".contains(*c))
-        .count()
-}
-
 #[derive(Clone)]
 struct Reference {
     prefix: usize,
@@ -320,7 +390,7 @@ fn read_clauses(
     blocks: &[Vec<u8>],
     prefixes: &[String],
 ) -> Result<(Vec<Entry>, usize, usize), String> {
-    let prefix_stress: Vec<usize> = prefixes.iter().map(|p| vowel_count(p)).collect();
+    let prefix_stress: Vec<usize> = prefixes.iter().map(|p| crate::core::syllables(p)).collect();
     let mut entries = Vec::new();
     let mut shared_lists = 0;
     let mut clauses = 0;
@@ -333,7 +403,7 @@ fn read_clauses(
         while cursor < data.len() {
             previous = front_string(data, &mut cursor, &previous)?;
             let clause = decode_text(&previous)?;
-            if vowel_count(&clause) == 0 {
+            if !clause.chars().any(crate::core::is_vowel) {
                 return Err(format!("Клаузула без ударной гласной: {clause:?}"));
             }
             let mask = u16_at(data, cursor)?;
@@ -400,7 +470,7 @@ fn read_clauses(
                 entries.push(Entry {
                     word: format!("{}{clause}", prefixes[reference.prefix]),
                     stress: prefix_stress[reference.prefix],
-                    part_of_speech: PARTS_OF_SPEECH[reference.pos].into(),
+                    part_of_speech: PARTS_OF_SPEECH[reference.pos],
                 });
             }
             clauses += 1;
@@ -494,6 +564,31 @@ mod tests {
     }
 
     #[test]
+    fn cache_invalidates_on_dictionary_change_or_damage() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test");
+        let lex = Lexicon::from_entries(
+            vec![Entry {
+                word: "ЗАМОК".into(),
+                stress: 1,
+                part_of_speech: "",
+            }],
+            String::new(),
+        );
+        save_index(&path, &[0; 32], &lex).unwrap();
+        assert_eq!(
+            read_index(&path, &[0; 32], 1),
+            Some((lex.word_index.clone(), lex.rhyme_index.clone()))
+        );
+        assert!(read_index(&path, &[1; 32], 1).is_none());
+        assert!(read_index(&path, &[0; 32], 2).is_none());
+        let mut data = fs::read(&path).unwrap();
+        data.pop();
+        fs::write(&path, data).unwrap();
+        assert!(read_index(&path, &[0; 32], 1).is_none());
+    }
+
+    #[test]
     fn malformed_container_is_rejected() {
         assert!(unpack_container(&[]).is_err());
         assert!(unpack_container(&[0; 100]).is_err());
@@ -514,7 +609,6 @@ mod tests {
         assert_eq!(exit_stresses, vec![0, 1]);
         assert!(lexicon.source.contains("168634 общих списков"));
         assert_eq!(lexicon.entries.len(), 3_139_098);
-        assert!(lexicon.entries.len() > 2_000_000);
         for (word, stress, pos) in [
             ("спеша", 1, "деепричастие"),
             ("фуража", 2, "существительное"),
@@ -534,6 +628,7 @@ mod tests {
         assert!(lexicon
             .entries
             .iter()
-            .all(|e| !e.word.chars().any(char::is_control) && e.stress < vowel_count(&e.word)));
+            .all(|e| !e.word.chars().any(char::is_control)
+                && e.stress < crate::core::syllables(&e.word)));
     }
 }

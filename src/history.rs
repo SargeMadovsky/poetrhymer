@@ -46,11 +46,11 @@ pub enum Event {
 }
 
 enum Command {
-    Record(String, Snapshot, Option<PathBuf>, String),
+    Record(String, Snapshot, Option<PathBuf>, String, usize),
     Catalogue,
     Checkpoint(Sender<Result<(), String>>),
     Preview(String),
-    FileMetadata(PathBuf, String, Sender<Option<Snapshot>>),
+    FileMetadata(PathBuf, String, Sender<Metadata>),
     Stop,
 }
 
@@ -59,6 +59,7 @@ pub struct History {
     pub rx: Receiver<Event>,
     worker: Option<JoinHandle<()>>,
     pub pending: usize,
+    queued_bytes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 pub fn new_document() -> String {
@@ -79,12 +80,27 @@ fn micros() -> u64 {
 }
 
 fn header(path: &Path) -> Result<Summary, String> {
+    let mut reader = BufReader::new(File::open(path).map_err(|e| e.to_string())?);
+    read_header(&mut reader)
+}
+
+fn read_header(reader: &mut impl BufRead) -> Result<Summary, String> {
     let mut line = String::new();
-    BufReader::new(File::open(path).map_err(|e| e.to_string())?)
+    reader
         .take(1024 * 1024)
         .read_line(&mut line)
         .map_err(|e| e.to_string())?;
-    serde_json::from_str(&line).map_err(|e| e.to_string())
+    if !line.ends_with('\n') {
+        return Err("Заголовок ревизии обрезан или слишком велик".into());
+    }
+    let summary: Summary = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+    if summary.id.len() != 20
+        || !summary.id.bytes().all(|b| b.is_ascii_digit())
+        || summary.id.parse::<u64>().is_err()
+    {
+        return Err("Некорректный номер ревизии".into());
+    }
+    Ok(summary)
 }
 
 fn read_revision(root: &Path, id: &str) -> Result<Snapshot, String> {
@@ -93,9 +109,10 @@ fn read_revision(root: &Path, id: &str) -> Result<Snapshot, String> {
     }
     let mut reader =
         BufReader::new(File::open(root.join(format!("{id}.rev"))).map_err(|e| e.to_string())?);
-    let mut line = String::new();
-    reader.read_line(&mut line).map_err(|e| e.to_string())?;
-    let summary: Summary = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+    let summary = read_header(&mut reader)?;
+    if summary.id != id {
+        return Err("Номер ревизии не совпадает с именем файла".into());
+    }
     let mut bytes = Vec::new();
     ZlibDecoder::new(reader)
         .take(64 * 1024 * 1024 + 1)
@@ -107,6 +124,33 @@ fn read_revision(root: &Path, id: &str) -> Result<Snapshot, String> {
     serde_json::from_slice(&bytes).map_err(|e| e.to_string())
 }
 
+const MAX_REVISION: usize = 64 * 1024 * 1024;
+const MAX_PENDING: usize = 256;
+use std::sync::atomic::Ordering::Relaxed;
+
+struct Size(usize);
+impl Write for Size {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len());
+        if self.0 > MAX_REVISION {
+            return Err(std::io::Error::other("Снимок больше 64 МиБ"));
+        }
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn valid_header(path: &Path) -> Result<Summary, String> {
+    let summary = header(path)?;
+    if path.file_stem().and_then(|s| s.to_str()) != Some(&summary.id) {
+        return Err("Некорректное имя файла ревизии".into());
+    }
+    Ok(summary)
+}
+
+pub type Metadata = Result<Option<Snapshot>, String>;
 type Recovery = Option<(Summary, Snapshot)>;
 
 impl History {
@@ -115,55 +159,67 @@ impl History {
         repaint: impl Fn() + Send + 'static,
     ) -> Result<(Self, Recovery, Option<String>), String> {
         fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-        let mut catalogue = Vec::new();
+        let mut paths = Vec::new();
         let mut warning = None;
         for entry in fs::read_dir(&root).map_err(|e| e.to_string())? {
             let path = entry.map_err(|e| e.to_string())?.path();
             if path.extension().is_some_and(|ext| ext == "rev") {
-                match header(&path) {
-                    Ok(summary)
-                        if path.file_stem().and_then(|s| s.to_str())
-                            == Some(summary.id.as_str()) =>
-                    {
-                        catalogue.push(summary)
-                    }
-                    _ => {
-                        warning = Some("Часть истории повреждена; исходные файлы сохранены".into())
-                    }
-                }
+                paths.push(path);
             }
         }
-        catalogue.sort_by(|a, b| b.id.cmp(&a.id));
+        // Filenames are zero-padded monotonic IDs. Read only enough for recovery.
+        paths.sort_unstable_by(|a, b| b.cmp(a));
         let mut recovered = None;
-        for summary in &catalogue {
-            match read_revision(&root, &summary.id) {
-                Ok(snapshot) => {
-                    recovered = Some((summary.clone(), snapshot));
+        let mut next = 0;
+        for path in &paths {
+            if let Ok(summary) = valid_header(path) {
+                next = next.max(summary.id.parse::<u64>().unwrap());
+                if let Ok(snapshot) = read_revision(&root, &summary.id) {
+                    recovered = Some((summary, snapshot));
                     break;
                 }
-                Err(_) => {
-                    warning = Some(
-                        "Последняя ревизия повреждена; восстановлена предыдущая доступная версия"
-                            .into(),
-                    )
-                }
             }
+            warning = Some("Последняя ревизия повреждена. Исходные файлы сохранены.".into());
         }
+        let queued_bytes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reserved = queued_bytes.clone();
         let (tx, commands) = mpsc::channel();
         let (events, rx) = mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let mut catalogue: VecDeque<_> = catalogue.into();
+            let mut catalogue = VecDeque::new();
             let mut queue = VecDeque::new();
-            let mut next = catalogue
-                .front()
-                .and_then(|s| s.id.parse::<u64>().ok())
-                .unwrap_or(0);
             let mut last_error = String::new();
             let mut stopping = false;
             loop {
-                match commands.recv_timeout(Duration::from_millis(500)) {
-                    Ok(Command::Record(document, snapshot, path, reason)) => {
-                        queue.push_back((document, snapshot, path, reason))
+                let command = commands.recv_timeout(Duration::from_millis(500));
+                if matches!(command, Ok(Command::Catalogue | Command::FileMetadata(..))) {
+                    let mut retry = Vec::new();
+                    let loading = !paths.is_empty();
+                    for path in paths.drain(..) {
+                        match valid_header(&path) {
+                            Ok(summary) => catalogue.push_back(summary),
+                            Err(_) => {
+                                // A temporarily locked or moved file can contain the newest
+                                // annotation. Only skip headers that are readable but corrupt.
+                                if File::open(&path).is_err() {
+                                    retry.push(path);
+                                }
+                                let _ = events.send(Event::Error(
+                                    "Часть истории недоступна. Файлы сохранены.".into(),
+                                ));
+                            }
+                        }
+                    }
+                    if loading {
+                        catalogue
+                            .make_contiguous()
+                            .sort_unstable_by(|a, b| b.id.cmp(&a.id));
+                    }
+                    paths = retry;
+                }
+                match command {
+                    Ok(Command::Record(document, snapshot, path, reason, size)) => {
+                        queue.push_back((document, snapshot, path, reason, size))
                     }
                     Ok(Command::Checkpoint(reply)) => {
                         let result = if queue.is_empty() {
@@ -186,30 +242,49 @@ impl History {
                         repaint();
                     }
                     Ok(Command::FileMetadata(path, text, reply)) => {
+                        if !paths.is_empty() {
+                            let _ = reply.send(Err(
+                                "История временно недоступна. Повторите открытие.".into(),
+                            ));
+                            repaint();
+                            continue;
+                        }
                         let digest = hex::encode(Sha256::digest(text.as_bytes()));
-                        let snapshot = catalogue
+                        let snapshot = match queue
                             .iter()
-                            .filter(|entry| {
-                                entry.path.as_ref() == Some(&path)
-                                    && entry.text_hash.as_ref() == Some(&digest)
-                            })
-                            .find_map(|entry| {
-                                read_revision(&root, &entry.id)
-                                    .ok()
-                                    .filter(|snapshot| snapshot.text == text)
-                            });
+                            .rev()
+                            .find(|(_, s, p, _, _)| p.as_ref() == Some(&path) && s.text == text)
+                        {
+                            Some((_, s, _, _, _)) => Ok(Some(s.clone())),
+                            None => catalogue
+                                .iter()
+                                .find(|entry| {
+                                    entry.path.as_ref() == Some(&path)
+                                        && entry.text_hash.as_ref() == Some(&digest)
+                                })
+                                .map(|entry| {
+                                    let snapshot = read_revision(&root, &entry.id)?;
+                                    if snapshot.text != text {
+                                        return Err("Содержимое ревизии изменилось".into());
+                                    }
+                                    Ok(snapshot)
+                                })
+                                .transpose(),
+                        };
                         let _ = reply.send(snapshot);
+                        repaint();
                     }
                     Ok(Command::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                         stopping = true
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
-                while let Some((document, snapshot, path, reason)) = queue.front() {
-                    next = micros().max(next + 1);
+                while let Some((document, snapshot, path, reason, size)) = queue.front() {
+                    next = micros().max(next.saturating_add(1));
                     match append(&root, next, document, snapshot, path.clone(), reason) {
                         Ok(summary) => {
                             catalogue.push_front(summary);
+                            reserved.fetch_sub(*size, Relaxed);
                             queue.pop_front();
                             last_error.clear();
                             let _ = events.send(Event::Saved);
@@ -238,6 +313,7 @@ impl History {
                 rx,
                 worker: Some(worker),
                 pending: 0,
+                queued_bytes,
             },
             recovered,
             warning,
@@ -250,7 +326,15 @@ impl History {
         snapshot: Snapshot,
         path: Option<PathBuf>,
         reason: &str,
-    ) {
+    ) -> Result<(), String> {
+        // Account for records both in transit and awaiting a retry. Oversized
+        // snapshots never reach the retry queue and cannot block later edits.
+        let mut size = Size(0);
+        serde_json::to_writer(&mut size, &snapshot).map_err(|e| e.to_string())?;
+        if self.pending >= MAX_PENDING || self.queued_bytes.load(Relaxed) + size.0 > MAX_REVISION {
+            return Err("Очередь истории заполнена".into());
+        }
+        self.queued_bytes.fetch_add(size.0, Relaxed);
         if self
             .tx
             .send(Command::Record(
@@ -258,11 +342,15 @@ impl History {
                 snapshot,
                 path,
                 reason.into(),
+                size.0,
             ))
-            .is_ok()
+            .is_err()
         {
-            self.pending += 1;
+            self.queued_bytes.fetch_sub(size.0, Relaxed);
+            return Err("Запись истории остановлена".into());
         }
+        self.pending += 1;
+        Ok(())
     }
 
     pub fn checkpoint(&self) -> Result<Receiver<Result<(), String>>, String> {
@@ -280,13 +368,23 @@ impl History {
         let _ = self.tx.send(Command::Preview(id.into()));
     }
 
-    pub fn file_metadata(&self, path: PathBuf, text: String) -> Result<Option<Snapshot>, String> {
+    pub fn request_metadata(
+        &self,
+        path: PathBuf,
+        text: String,
+    ) -> Result<Receiver<Metadata>, String> {
         let (tx, rx) = mpsc::channel();
         self.tx
             .send(Command::FileMetadata(path, text, tx))
             .map_err(|e| e.to_string())?;
-        rx.recv_timeout(Duration::from_secs(3))
-            .map_err(|e| e.to_string())
+        Ok(rx)
+    }
+
+    #[cfg(test)]
+    fn file_metadata(&self, path: PathBuf, text: String) -> Result<Option<Snapshot>, String> {
+        self.request_metadata(path, text)?
+            .recv_timeout(Duration::from_secs(3))
+            .map_err(|e| e.to_string())?
     }
 
     pub fn shutdown(&mut self) {
@@ -320,7 +418,9 @@ fn append(
         document: document.into(),
         title: snapshot
             .title
-            .clone()
+            .as_deref()
+            // Only the catalogue label is abbreviated. The snapshot keeps the full title.
+            .map(|title| title.chars().take(256).collect::<String>())
             .or_else(|| {
                 path.as_ref()
                     .and_then(|p| p.file_name())
@@ -360,14 +460,60 @@ mod tests {
     }
 
     #[test]
+    fn long_title_roundtrips_without_overflowing_the_catalogue_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = snapshot("Текст");
+        state.title = Some("я".repeat(524_288));
+        let entry = append(dir.path(), 1, "doc", &state, None, "Набор").unwrap();
+        let path = dir.path().join(format!("{}.rev", entry.id));
+        assert_eq!(header(&path).unwrap().title.chars().count(), 256);
+        assert_eq!(
+            read_revision(dir.path(), &entry.id).unwrap().title,
+            state.title
+        );
+        let wrong_id = "00000000000000000002";
+        fs::rename(path, dir.path().join(format!("{wrong_id}.rev"))).unwrap();
+        assert!(read_revision(dir.path(), wrong_id).is_err());
+    }
+
+    #[test]
+    fn queue_capacity_and_permanent_errors_do_not_block_later_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut history, _, _) = History::open(dir.path().into(), || {}).unwrap();
+        let mut count = Size(MAX_REVISION);
+        assert!(count.write_all(b"x").is_err());
+        history.queued_bytes.store(MAX_REVISION, Relaxed);
+        assert!(history
+            .record("doc", snapshot("error"), None, "test")
+            .is_err());
+        assert_eq!(history.pending, 0);
+        history.queued_bytes.store(0, Relaxed);
+        history.record("doc", snapshot("ok"), None, "test").unwrap();
+        history.shutdown();
+        assert_eq!(
+            History::open(dir.path().into(), || {})
+                .unwrap()
+                .1
+                .unwrap()
+                .1
+                .text,
+            "ok"
+        );
+    }
+
+    #[test]
     fn all_edits_survive_restart_and_documents_stay_separate() {
         let dir = tempfile::tempdir().unwrap();
         let (mut history, recovered, _) = History::open(dir.path().into(), || {}).unwrap();
         assert!(recovered.is_none());
         for n in 0..175 {
-            history.record("first", snapshot(&format!("Строка {n}")), None, "Набор");
+            history
+                .record("first", snapshot(&format!("Строка {n}")), None, "Набор")
+                .unwrap();
         }
-        history.record("second", snapshot("Другая песня"), None, "Новый документ");
+        history
+            .record("second", snapshot("Другая песня"), None, "Новый документ")
+            .unwrap();
         history
             .checkpoint()
             .unwrap()
@@ -387,7 +533,9 @@ mod tests {
         };
         assert_eq!(entries.len(), 176);
         let old = read_revision(dir.path(), &entries[175].id).unwrap();
-        history.record("first", old, None, "Восстановление");
+        history
+            .record("first", old, None, "Восстановление")
+            .unwrap();
         history.shutdown();
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 177);
         assert_eq!(
@@ -464,7 +612,9 @@ mod tests {
             choice: crate::meter::Choice::Regular(crate::meter::Meter::Iamb),
             feet: Some(2),
         });
-        history.record("first", state, Some(path.clone()), "Ручное ударение");
+        history
+            .record("first", state, Some(path.clone()), "Ручное ударение")
+            .unwrap();
         history.shutdown();
         let (history, _, _) = History::open(dir.path().into(), || {}).unwrap();
         let metadata = history
@@ -484,6 +634,94 @@ mod tests {
     }
 
     #[test]
+    fn temporarily_unavailable_headers_are_retried_on_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_owned();
+        let path = PathBuf::from("poem.txt");
+        let (mut history, _, _) = History::open(root.clone(), || {}).unwrap();
+        history
+            .record("doc", snapshot("Замок"), Some(path.clone()), "Правка")
+            .unwrap();
+        history.shutdown();
+        let (history, _, _) = History::open(root.clone(), || {}).unwrap();
+        let rev = fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+        let offline = root.join("offline");
+        fs::rename(&rev, &offline).unwrap();
+        assert!(history.file_metadata(path.clone(), "Замок".into()).is_err());
+        fs::rename(&offline, &rev).unwrap();
+        assert!(history
+            .file_metadata(path, "Замок".into())
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn matching_but_unreadable_revision_does_not_mean_no_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = PathBuf::from("poem.txt");
+        let (mut history, _, _) = History::open(dir.path().to_owned(), || {}).unwrap();
+        history
+            .record("doc", snapshot("Замок"), Some(path.clone()), "Правка")
+            .unwrap();
+        history.checkpoint().unwrap().recv().unwrap().unwrap();
+        let rev = fs::read_dir(dir.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        fs::write(rev, b"incomplete").unwrap();
+        assert!(history.file_metadata(path, "Замок".into()).is_err());
+    }
+
+    #[test]
+    #[ignore = "local disk and parsing workload"]
+    fn long_editing_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut history, _, _) = History::open(dir.path().to_owned(), || {}).unwrap();
+        let too_big = snapshot(&"a".repeat(MAX_REVISION));
+        assert!(history
+            .record("doc", too_big, None, "Большой файл")
+            .is_err());
+        assert_eq!(history.pending, 0);
+        let mut document = (0..1000)
+            .map(|i| format!("Над рекой горит закат {i}\n"))
+            .collect::<String>();
+        let start = std::time::Instant::now();
+        for _ in 0..200 {
+            document.push('я');
+            history
+                .record("doc", snapshot(&document), None, "Набор")
+                .unwrap();
+        }
+        history.checkpoint().unwrap().recv().unwrap().unwrap();
+        history.shutdown();
+        let bytes: u64 = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().metadata().unwrap().len())
+            .sum();
+        println!(
+            "200 snapshots, {} final bytes: {} bytes on disk in {:?}",
+            document.len(),
+            bytes,
+            start.elapsed()
+        );
+        let start = std::time::Instant::now();
+        let (_history, recovered, _) = History::open(dir.path().to_owned(), || {}).unwrap();
+        println!("Reopen {:?}", start.elapsed());
+        assert_eq!(recovered.unwrap().1.text, document);
+        for passes in [3, 1] {
+            let start = std::time::Instant::now();
+            for _ in 0..100 {
+                for _ in 0..passes {
+                    std::hint::black_box(crate::core::parse_lines(&document));
+                }
+            }
+            println!("100 frames x {passes} parses: {:?}", start.elapsed());
+        }
+    }
+
+    #[test]
     fn failed_writes_are_reported_and_retried_in_order() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("history");
@@ -491,7 +729,9 @@ mod tests {
         let (mut history, _, _) = History::open(root.clone(), || {}).unwrap();
         fs::rename(&root, &offline).unwrap();
         fs::write(&root, b"not a directory").unwrap();
-        history.record("doc", snapshot("Первая правка"), None, "Набор");
+        history
+            .record("doc", snapshot("Первая правка"), None, "Набор")
+            .unwrap();
         assert!(matches!(
             history.rx.recv_timeout(Duration::from_secs(3)).unwrap(),
             Event::Error(_)
@@ -502,7 +742,9 @@ mod tests {
             .recv_timeout(Duration::from_secs(3))
             .unwrap()
             .is_err());
-        history.record("doc", snapshot("Вторая правка"), None, "Набор");
+        history
+            .record("doc", snapshot("Вторая правка"), None, "Набор")
+            .unwrap();
         fs::remove_file(&root).unwrap();
         fs::rename(&offline, &root).unwrap();
         let mut saved = 0;

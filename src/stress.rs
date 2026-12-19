@@ -39,9 +39,7 @@ pub struct Analysis {
     pub unknown: usize,
 }
 
-pub fn is_vowel(c: char) -> bool {
-    "аеёиоуыэюяАЕЁИОУЫЭЮЯ".contains(c)
-}
+pub use core::is_vowel;
 /// Visible accent marks are unnecessary on monosyllables and words containing ё.
 pub fn needs_mark(word: &str) -> bool {
     core::syllables(word) > 1 && !word.contains(['ё', 'Ё'])
@@ -52,8 +50,19 @@ pub fn clean(word: &str) -> String {
 }
 
 fn word_spans(text: &str) -> Vec<Range<usize>> {
+    parsed_word_spans(text, &core::parse_lines(text), &|| false)
+}
+
+fn parsed_word_spans(
+    text: &str,
+    lines: &[core::LineInfo],
+    stop: &dyn Fn() -> bool,
+) -> Vec<Range<usize>> {
     let mut spans = Vec::new();
-    for line in core::parse_lines(text) {
+    for line in lines {
+        if stop() {
+            return Vec::new();
+        }
         if line.section.is_some() {
             continue;
         }
@@ -103,28 +112,39 @@ pub fn dictionary_choices(word: &str, lexicon: Option<&Lexicon>) -> Vec<usize> {
             }
         }
     }
-    choices.retain(|stress| *stress < core::syllables(word));
+    let syllables = core::syllables(word);
+    choices.retain(|stress| *stress < syllables);
     choices.sort_unstable();
     choices.dedup();
     choices
 }
 
 pub fn analyze(text: &str, marks: &[Mark], lexicon: Option<&Lexicon>) -> Analysis {
+    analyze_until(text, &core::parse_lines(text), marks, lexicon, &|| false)
+}
+
+pub fn analyze_until(
+    text: &str,
+    lines: &[core::LineInfo],
+    marks: &[Mark],
+    lexicon: Option<&Lexicon>,
+    stop: &dyn Fn() -> bool,
+) -> Analysis {
     let mut cache = HashMap::new();
     let by_start: HashMap<_, _> = marks.iter().map(|mark| (mark.start, mark)).collect();
     let mut analysis = Analysis::default();
-    for span in word_spans(text) {
+    for span in parsed_word_spans(text, lines, stop) {
+        if stop() {
+            return Analysis::default();
+        }
         let word = &text[span.clone()];
-        let vowels: Vec<_> = word
-            .char_indices()
-            .filter(|(_, c)| is_vowel(*c))
-            .map(|(i, _)| i)
-            .collect();
+        let mut vowels = Vec::new();
         let mut explicit = Vec::new();
         let mut last_vowel = None;
         for (offset, c) in word.char_indices() {
             if is_vowel(c) {
-                last_vowel = vowels.iter().position(|i| *i == offset);
+                last_vowel = Some(vowels.len());
+                vowels.push(offset);
             } else if c == '\u{301}' {
                 if let Some(vowel) = last_vowel.take() {
                     explicit.push(vowel);
@@ -179,6 +199,9 @@ pub fn analyze(text: &str, marks: &[Mark], lexicon: Option<&Lexicon>) -> Analysi
 }
 
 pub fn retain_valid(text: &str, marks: &mut Vec<Mark>) {
+    if marks.is_empty() {
+        return;
+    }
     let spans = word_spans(text);
     marks.retain(|mark| {
         spans
@@ -193,14 +216,14 @@ pub fn retain_valid(text: &str, marks: &mut Vec<Mark>) {
 
 /// Shift intact words across one edit; touching a word invalidates its mark.
 pub fn rebase(before: &str, after: &str, marks: &mut Vec<Mark>) {
-    if before != after {
+    if !marks.is_empty() && before != after {
         let (old, new) = edit_ranges(before, after);
         rebase_edit(old, new.end, marks);
     }
     retain_valid(after, marks);
 }
 
-fn edit_ranges(before: &str, after: &str) -> (Range<usize>, Range<usize>) {
+pub(crate) fn edit_ranges(before: &str, after: &str) -> (Range<usize>, Range<usize>) {
     let mut prefix = before
         .bytes()
         .zip(after.bytes())
@@ -223,7 +246,7 @@ fn edit_ranges(before: &str, after: &str) -> (Range<usize>, Range<usize>) {
     (prefix..before.len() - suffix, prefix..after.len() - suffix)
 }
 
-fn rebase_edit(old: Range<usize>, new_end: usize, marks: &mut Vec<Mark>) {
+pub(crate) fn rebase_edit(old: Range<usize>, new_end: usize, marks: &mut Vec<Mark>) {
     marks.retain_mut(|mark| {
         if mark.start + mark.word.len() <= old.start {
             true
@@ -244,6 +267,10 @@ pub struct ImportedPaste {
 }
 
 impl ImportedPaste {
+    pub fn range(&self) -> (Range<usize>, usize) {
+        (self.old.clone(), self.new_end)
+    }
+
     pub fn cursor_index(&self, index: usize) -> usize {
         index - self.removed_chars.partition_point(|&at| at < index)
     }
@@ -340,6 +367,7 @@ pub fn accented(word: &str, vowel: usize) -> String {
     }
 }
 
+#[cfg(any(test, feature = "smoke"))]
 pub fn export(text: &str, analysis: &Analysis) -> String {
     export_range(text, analysis, 0..text.len())
 }
@@ -397,7 +425,7 @@ mod tests {
                 .map(|(word, stress)| Entry {
                     word: word.into(),
                     stress,
-                    part_of_speech: String::new(),
+                    part_of_speech: "",
                 })
                 .collect(),
             "test".into(),
@@ -544,7 +572,7 @@ mod tests {
                 .map(|stress| Entry {
                     word: "выходит".into(),
                     stress,
-                    part_of_speech: "глагол".into(),
+                    part_of_speech: "глагол",
                 })
                 .collect(),
             "fixture".into(),

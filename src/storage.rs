@@ -70,6 +70,12 @@ pub fn documents_directory() -> PathBuf {
 }
 
 pub fn default_dictionary_folder() -> PathBuf {
+    #[cfg(feature = "smoke")]
+    if crate::smoke_test() {
+        if let Some(folder) = std::env::var_os("POETRHYMER_TEST_DICTIONARY") {
+            return PathBuf::from(folder);
+        }
+    }
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(app_directory)
@@ -116,11 +122,89 @@ pub fn app_directory() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-pub fn data_directory() -> PathBuf {
+fn data_root() -> PathBuf {
+    #[cfg(feature = "smoke")]
+    if crate::smoke_test() {
+        return app_directory().join("tmp/smoke-test/data");
+    }
+    #[cfg(test)]
+    {
+        // A separate, self-cleaning profile for each test thread.
+        thread_local! {static TEST_ROOT:tempfile::TempDir=tempfile::tempdir().unwrap();}
+        if cfg!(test) {
+            return TEST_ROOT.with(|root| root.path().to_path_buf());
+        }
+    }
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(app_directory)
         .join("Poetrhymer/data")
+}
+
+struct Profile {
+    slot: u32,
+    path: PathBuf,
+    _lease: fs::File,
+}
+
+static PROFILE: std::sync::OnceLock<Profile> = std::sync::OnceLock::new();
+
+fn lock_file(path: &Path) -> std::io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+}
+
+fn acquire_profile(root: &Path, handoff: Option<u32>) -> std::io::Result<Profile> {
+    fs::create_dir_all(root)?;
+    let allocation = lock_file(&root.join("profiles.lock"))?;
+    allocation.lock()?;
+    for slot in handoff.unwrap_or(0)..=u32::MAX {
+        let path = if slot == 0 {
+            root.to_owned()
+        } else {
+            root.join(format!("windows/{slot}"))
+        };
+        fs::create_dir_all(&path)?;
+        let lease = lock_file(&path.join("active.lock"))?;
+        // During a two-phase restart both processes briefly share the same lease.
+        if handoff.is_none() {
+            match lease.try_lock() {
+                Ok(()) => lease.unlock()?,
+                Err(fs::TryLockError::WouldBlock) => continue,
+                Err(fs::TryLockError::Error(e)) => return Err(e),
+            }
+        }
+        lease.lock_shared()?;
+        return Ok(Profile {
+            slot,
+            path,
+            _lease: lease,
+        });
+    }
+    Err(std::io::Error::other("Нет свободного профиля"))
+}
+
+pub fn init_profile(restarting: bool) -> std::io::Result<()> {
+    let handoff = restarting
+        .then(|| std::env::var("POETRHYMER_SLOT").ok()?.parse().ok())
+        .flatten();
+    let profile = acquire_profile(&data_root(), handoff)?;
+    let _ = PROFILE.set(profile);
+    Ok(())
+}
+
+pub fn slot() -> u32 {
+    PROFILE.get().map_or(0, |p| p.slot)
+}
+
+pub fn data_directory() -> PathBuf {
+    PROFILE
+        .get()
+        .map_or_else(data_root, |profile| profile.path.clone())
 }
 
 fn recovery_path() -> PathBuf {
@@ -136,7 +220,31 @@ pub fn load_recovery() -> Option<Session> {
     };
     read(&path)
         .or_else(|| read(&path.with_extension("json.bak")))
-        .or_else(|| read(&app_directory().join("local-data/recovery.json")))
+        .or_else(|| {
+            (!cfg!(test) && slot() == 0)
+                .then(|| {
+                    let previous = app_directory().join("local-data/recovery.json");
+                    read(&previous).or_else(|| read(&previous.with_extension("json.bak")))
+                })
+                .flatten()
+        })
+}
+
+pub fn archive_session(session: &Session) -> Result<PathBuf, String> {
+    let path = data_directory()
+        .join("conflicts")
+        .join(format!("{}.json", crate::history::new_document()));
+    save_checked(
+        &data_root(),
+        &path,
+        &serde_json::to_string(session).map_err(|e| e.to_string())?,
+        None,
+    )
+    .map_err(|e| match e {
+        SaveError::Changed(_) => "Файл архива уже существует".to_owned(),
+        SaveError::Io(e) => e,
+    })?;
+    Ok(path)
 }
 
 pub fn save_recovery(session: &Session) -> Result<(), String> {
@@ -147,32 +255,99 @@ pub fn save_recovery(session: &Session) -> Result<(), String> {
 pub fn read_text(path: &Path) -> Result<String, String> {
     let bytes = fs::read(path).map_err(|e| format!("Не удалось открыть файл: {e}"))?;
     String::from_utf8(bytes)
-        .map(|s| s.trim_start_matches('\u{feff}').to_owned())
+        .map(|mut s| {
+            if s.starts_with('\u{feff}') {
+                s.drain(..'\u{feff}'.len_utf8());
+            }
+            s
+        })
         .map_err(|_| "Файл должен быть в кодировке UTF-8".into())
 }
 
-pub fn write_text(path: &Path, text: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|e| format!("Не удалось создать папку: {e}"))?;
+#[derive(Debug, PartialEq)]
+pub enum SaveError {
+    Changed(Option<String>),
+    Io(String),
+}
+
+// Serialize the compare-and-replace step across all Poetrhymer windows, including
+// secondary profiles. A missing destination must still be missing at commit.
+pub fn save_document(path: &Path, text: &str, expected: Option<&str>) -> Result<(), SaveError> {
+    save_checked(&data_root(), path, text, expected)
+}
+
+fn save_checked(
+    root: &Path,
+    path: &Path,
+    text: &str,
+    expected: Option<&str>,
+) -> Result<(), SaveError> {
+    let io = |e: std::io::Error| SaveError::Io(e.to_string());
+    fs::create_dir_all(root).map_err(io)?;
+    let lock = lock_file(&root.join("save.lock")).map_err(io)?;
+    lock.try_lock()
+        .map_err(|_| SaveError::Io("Идёт другое сохранение. Повторите попытку.".into()))?;
+    let disk = if path.try_exists().map_err(io)? {
+        Some(read_text(path).map_err(SaveError::Io)?)
+    } else {
+        None
+    };
+    if disk.as_deref() != expected {
+        return Err(SaveError::Changed(disk));
     }
-    // Write and flush a sibling file first. Preserve the previous contents as .bak.
-    let mut temp_name = path.as_os_str().to_os_string();
-    temp_name.push(".poetrhymer-tmp");
-    let temp = PathBuf::from(temp_name);
+    if disk.is_none() {
+        use std::io::Write;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        fs::create_dir_all(parent).map_err(io)?;
+        let mut file = tempfile::NamedTempFile::new_in(parent).map_err(io)?;
+        file.write_all(text.as_bytes()).map_err(io)?;
+        file.as_file().sync_all().map_err(io)?;
+        file.persist_noclobber(path).map_err(|e| io(e.error))?;
+        return Ok(());
+    }
+    write_impl(path, text, expected).map_err(SaveError::Io)
+}
+
+pub fn write_text(path: &Path, text: &str) -> Result<(), String> {
+    write_impl(path, text, None)
+}
+
+fn write_impl(path: &Path, text: &str, expected: Option<&str>) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| format!("Не удалось создать папку: {e}"))?;
     let mut backup_name = path.as_os_str().to_os_string();
     backup_name.push(".bak");
     let backup = PathBuf::from(backup_name);
     let save = || -> std::io::Result<()> {
         use std::io::Write;
-        let mut file = fs::File::create(&temp)?;
+        // Use unique sibling files. A failed copy must not truncate the last good backup.
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
         file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        if path.exists() {
-            fs::copy(path, &backup)?;
+        file.as_file().sync_all()?;
+        if path.try_exists()? {
+            let mut previous = tempfile::NamedTempFile::new_in(parent)?;
+            std::io::copy(&mut fs::File::open(path)?, &mut previous)?;
+            previous.as_file().sync_all()?;
+            if let Some(expected) = expected {
+                if read_text(previous.path()).as_deref() != Ok(expected)
+                    || read_text(path).as_deref() != Ok(expected)
+                {
+                    return Err(std::io::Error::other(
+                        "Файл изменён во время записи. Повторите сохранение.",
+                    ));
+                }
+            }
+            previous.persist(&backup)?;
+        } else if expected.is_some() {
+            return Err(std::io::Error::other("Файл удалён во время записи."));
         }
-        // Windows rename replaces an existing file through Rust's MoveFileExW implementation.
-        fs::rename(&temp, path)?;
+        file.persist(path)?;
         Ok(())
     };
     save().map_err(|e| format!("Не удалось сохранить файл: {e}"))
@@ -181,6 +356,38 @@ pub fn write_text(path: &Path, text: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn independent_windows_keep_their_slots_until_restart_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = acquire_profile(dir.path(), None).unwrap();
+        let second = acquire_profile(dir.path(), None).unwrap();
+        assert_ne!(first.path, second.path);
+        let child = acquire_profile(dir.path(), Some(first.slot)).unwrap();
+        drop(first);
+        assert_eq!(acquire_profile(dir.path(), None).unwrap().slot, 2);
+        drop(child);
+        assert_eq!(acquire_profile(dir.path(), None).unwrap().slot, 0);
+    }
+
+    #[test]
+    fn two_windows_and_external_deletion_cannot_clobber_disk_or_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("стих.txt");
+        let save =
+            |text: &str, expected: Option<&str>| save_checked(dir.path(), &path, text, expected);
+        save("old", None).unwrap();
+        save("first", Some("old")).unwrap();
+        assert_eq!(
+            save("second", Some("old")),
+            Err(SaveError::Changed(Some("first".into())))
+        );
+        assert_eq!(read_text(&path).unwrap(), "first");
+        assert_eq!(read_text(&path.with_extension("txt.bak")).unwrap(), "old");
+        fs::remove_file(&path).unwrap();
+        assert_eq!(save("second", Some("first")), Err(SaveError::Changed(None)));
+        assert!(!path.exists());
+    }
+
     #[test]
     fn older_recovery_files_load_without_rhyme_links() {
         let session: Session =
@@ -245,17 +452,35 @@ mod tests {
         );
     }
     #[test]
+    fn saving_preserves_unrelated_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("poem.txt.poetrhymer-tmp");
+        fs::write(&other, "other").unwrap();
+        write_text(&dir.path().join("poem.txt"), "text").unwrap();
+        assert_eq!(read_text(&other).unwrap(), "other");
+    }
+
+    #[test]
+    fn failed_backup_keeps_original_and_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("poem.txt");
+        fs::write(&path, "original").unwrap();
+        fs::create_dir(dir.path().join("poem.txt.bak")).unwrap();
+        assert!(write_text(&path, "replacement").is_err());
+        assert_eq!(read_text(&path).unwrap(), "original");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
     fn save_twice_preserves_previous_file_and_utf8() {
-        let dir = std::env::temp_dir().join(format!("poetrhymer-test-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("poem.txt");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("poem.txt");
         write_text(&path, "Первая строка\r\nЁж").unwrap();
         write_text(&path, "Вторая строка").unwrap();
         assert_eq!(read_text(&path).unwrap(), "Вторая строка");
         assert_eq!(
-            read_text(&dir.join("poem.txt.bak")).unwrap(),
+            read_text(&dir.path().join("poem.txt.bak")).unwrap(),
             "Первая строка\r\nЁж"
         );
-        fs::remove_dir_all(dir).unwrap();
     }
 }

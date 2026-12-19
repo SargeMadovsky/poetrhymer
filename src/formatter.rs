@@ -6,7 +6,7 @@ pub struct FormattedPaste {
     pub title: Option<String>,
 }
 
-fn heading(line: &str) -> Option<(usize, &str)> {
+pub(crate) fn heading(line: &str) -> Option<(usize, &str)> {
     let count = line.chars().take_while(|c| *c == '#').count();
     if !(1..=6).contains(&count) || !line[count..].starts_with(char::is_whitespace) {
         return None;
@@ -19,7 +19,7 @@ fn heading(line: &str) -> Option<(usize, &str)> {
     (!text.is_empty()).then_some((count, text))
 }
 
-fn bold_heading(line: &str) -> Option<&str> {
+pub(crate) fn bold_heading(line: &str) -> Option<&str> {
     let line = line.trim_end_matches(':').trim_end();
     for marker in ["***", "___", "**", "__"] {
         if let Some(inner) = line

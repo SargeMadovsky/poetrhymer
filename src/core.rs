@@ -15,7 +15,7 @@ pub fn syllables(text: &str) -> usize {
     text.chars().filter(|c| is_vowel(*c)).count()
 }
 
-fn is_vowel(c: char) -> bool {
+pub fn is_vowel(c: char) -> bool {
     "аеёиоуыэюяАЕЁИОУЫЭЮЯ".contains(c)
 }
 
@@ -27,14 +27,10 @@ fn heading_title(line: &str) -> Option<String> {
     let line = line.trim();
     let title = if let Some(title) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
         (!title.contains(['[', ']'])).then_some(title)?
-    } else if let Some(title) = line.strip_prefix("**").and_then(|s| s.strip_suffix("**")) {
-        (!title.contains("**")).then_some(title)?
+    } else if let Some(title) = crate::formatter::bold_heading(line) {
+        title
     } else {
-        let hashes = line.chars().take_while(|c| *c == '#').count();
-        if !(1..=6).contains(&hashes) || !line[hashes..].starts_with(char::is_whitespace) {
-            return None;
-        }
-        line[hashes..].trim().trim_end_matches('#').trim()
+        crate::formatter::heading(line)?.1
     };
     (!title.trim().is_empty()).then(|| title.trim().to_owned())
 }
@@ -64,7 +60,10 @@ pub fn parse_lines(text: &str) -> Vec<LineInfo> {
             let result = LineInfo {
                 index,
                 span: offset..offset + line.len(),
-                last_word: end.map(|end| offset + start..offset + end),
+                last_word: end.and_then(|end| {
+                    let first = line[start..end].find(char::is_alphabetic)?;
+                    Some(offset + start + first..offset + end)
+                }),
                 syllables: if section.is_some() {
                     0
                 } else {
@@ -79,9 +78,9 @@ pub fn parse_lines(text: &str) -> Vec<LineInfo> {
 }
 
 /// Visual positions in groups of four; absolute line indices remain stable IDs.
-pub fn verse_numbers(text: &str) -> Vec<Option<usize>> {
+pub fn verse_numbers(text: &str, lines: &[LineInfo]) -> Vec<Option<usize>> {
     let mut next = 0;
-    parse_lines(text)
+    lines
         .iter()
         .map(|line| {
             if line.section.is_some() || text[line.span.clone()].trim().is_empty() {
@@ -98,8 +97,8 @@ pub fn verse_numbers(text: &str) -> Vec<Option<usize>> {
         .collect()
 }
 
-pub fn line_label(text: &str, index: usize) -> String {
-    match verse_numbers(text).get(index).copied().flatten() {
+pub fn line_label(numbers: &[Option<usize>], index: usize) -> String {
+    match numbers.get(index).copied().flatten() {
         Some(number) => format!("{number} · строка {}", index + 1),
         None => format!("строка {}", index + 1),
     }
@@ -110,8 +109,9 @@ mod numbering_tests {
     #[test]
     fn numbering_restarts_at_stanzas_sections_and_after_four_lines() {
         let text = "[Куплет]\nРаз\nДва\nТри\nЧетыре\nПять\n\nСнова\n[Припев]\nЁж\n";
+        let numbers = super::verse_numbers(text, &super::parse_lines(text));
         assert_eq!(
-            super::verse_numbers(text),
+            numbers,
             vec![
                 None,
                 Some(1),
@@ -126,15 +126,19 @@ mod numbering_tests {
                 None
             ]
         );
-        assert_eq!(super::line_label(text, 9), "1 · строка 10");
+        assert_eq!(super::line_label(&numbers, 9), "1 · строка 10");
         assert_eq!(text.lines().nth(9), Some("Ёж"));
     }
 }
 
 /// Suggest a partner only within the current stanza. This lightweight suffix
 /// heuristic is a visible suggestion, not an inferred mandatory rhyme scheme.
-pub fn suggest_anchor(text: &str, selected: usize) -> Option<usize> {
-    let lines = parse_lines(text);
+#[cfg(test)]
+fn suggest_anchor(text: &str, selected: usize) -> Option<usize> {
+    suggest_anchor_in(text, &parse_lines(text), selected)
+}
+
+pub fn suggest_anchor_in(text: &str, lines: &[LineInfo], selected: usize) -> Option<usize> {
     let line = lines.get(selected)?;
     let target = text.get(line.last_word.clone()?)?;
     let start = (0..selected)
@@ -173,7 +177,7 @@ pub fn suggest_anchor(text: &str, selected: usize) -> Option<usize> {
         .map(|(_, _, _, index)| index)
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RhymeLink {
     pub target: usize,
     pub anchor: Option<usize>,
@@ -204,8 +208,12 @@ impl RhymeLink {
         })
     }
 
-    pub fn is_valid(&self, text: &str) -> bool {
-        let lines = parse_lines(text);
+    #[cfg(test)]
+    pub(crate) fn is_valid(&self, text: &str) -> bool {
+        self.matches_lines(text, &parse_lines(text))
+    }
+
+    pub fn matches_lines(&self, text: &str, lines: &[LineInfo]) -> bool {
         let matches = |index: usize, expected: &str| {
             lines.get(index).is_some_and(|line| {
                 line.last_word.is_some() && &text[line.span.clone()] == expected
@@ -266,7 +274,7 @@ pub struct Candidate {
     pub word: String,
     pub stressed: String,
     pub syllables: usize,
-    pub part_of_speech: String,
+    pub part_of_speech: &'static str,
     pub score: u32,
 }
 
@@ -334,13 +342,24 @@ pub(crate) fn rhyme_tail(word: &str, stress: usize) -> Option<(String, Option<ch
     None
 }
 
+#[cfg(test)]
 pub fn search_rhymes(
     lexicon: &Lexicon,
     anchor: &str,
     filter: &SearchFilter,
     limit: usize,
 ) -> Vec<Candidate> {
-    search_rhymes_impl(lexicon, anchor, filter, limit, true)
+    search_rhymes_impl(lexicon, anchor, filter, limit, true, &|| false)
+}
+
+pub fn cancellable_search(
+    lexicon: &Lexicon,
+    anchor: &str,
+    filter: &SearchFilter,
+    limit: usize,
+    stop: &dyn Fn() -> bool,
+) -> Vec<Candidate> {
+    search_rhymes_impl(lexicon, anchor, filter, limit, true, stop)
 }
 
 fn search_rhymes_impl(
@@ -349,6 +368,7 @@ fn search_rhymes_impl(
     filter: &SearchFilter,
     limit: usize,
     indexed: bool,
+    stop: &dyn Fn() -> bool,
 ) -> Vec<Candidate> {
     if limit == 0 {
         return Vec::new();
@@ -388,7 +408,10 @@ fn search_rhymes_impl(
     } else {
         (0..lexicon.entries.len()).collect()
     };
-    for index in indices {
+    for (offset, index) in indices.into_iter().enumerate() {
+        if offset.is_multiple_of(256) && stop() {
+            return vec![];
+        }
         let entry = &lexicon.entries[index];
         let count = syllables(&entry.word);
         if filter.syllables.is_some_and(|expected| expected != count) {
@@ -412,39 +435,65 @@ fn search_rhymes_impl(
             .iter()
             .map(|(anchor_tail, anchor_preceding)| {
                 if tail == *anchor_tail {
-                    100 + u32::from(preceding == *anchor_preceding) * 20
+                    let consonant = preceding.is_some_and(|c| "бвгджзйклмнпрстфхцчшщ".contains(c));
+                    100 + u32::from(consonant && preceding == *anchor_preceding) * 20
                 } else {
                     0
                 }
             })
             .max()
             .unwrap_or(0);
-        if score == 0 || !seen.insert((word, entry.stress, entry.part_of_speech.clone())) {
+        if score == 0 || !seen.insert((word.clone(), entry.stress, entry.part_of_speech)) {
             continue;
         }
-        candidates.push(Candidate {
-            word: entry.word.clone(),
-            stressed: with_stress(&entry.word, entry.stress),
-            syllables: count,
-            part_of_speech: entry.part_of_speech.clone(),
-            score,
-        });
+        // Import index is the tie-breaker formerly provided by stable sorting.
+        candidates.push((std::cmp::Reverse(score), count, word, index));
     }
-    candidates.sort_by_cached_key(|candidate| {
-        (
-            std::cmp::Reverse(candidate.score),
-            candidate.syllables,
-            candidate.word.to_lowercase(),
-        )
-    });
-    candidates.truncate(limit);
+    if indexed && candidates.len() > limit {
+        candidates.select_nth_unstable(limit);
+        candidates.truncate(limit);
+    }
+    candidates.sort_unstable();
     candidates
+        .into_iter()
+        .take(limit)
+        .map(|(std::cmp::Reverse(score), syllables, _, index)| {
+            let entry = &lexicon.entries[index];
+            Candidate {
+                word: entry.word.clone(),
+                stressed: with_stress(&entry.word, entry.stress),
+                syllables,
+                part_of_speech: entry.part_of_speech,
+                score,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::lexicon::Entry;
+
+    #[test]
+    fn close_rhymes_require_an_actual_consonant() {
+        let lex = Lexicon::from_entries(
+            [("ол", 0), ("аол", 1), ("стол", 0), ("тол", 0)]
+                .into_iter()
+                .map(|(word, stress)| Entry {
+                    word: word.into(),
+                    stress,
+                    part_of_speech: "",
+                })
+                .collect(),
+            "fixture".into(),
+        );
+        for (anchor, score) in [("о́л", 100), ("яао́л", 100), ("то́л", 120)] {
+            let result = search_rhymes(&lex, anchor, &SearchFilter::default(), 10);
+            assert_eq!(result[0].score, score);
+        }
+        assert!(cancellable_search(&lex, "то́л", &SearchFilter::default(), 10, &|| true).is_empty());
+    }
 
     #[test]
     fn indexed_search_matches_full_scan_for_variants_filters_and_limits() {
@@ -468,7 +517,7 @@ mod tests {
         .map(|(word, stress, pos)| Entry {
             word: word.into(),
             stress,
-            part_of_speech: pos.into(),
+            part_of_speech: pos,
         })
         .collect();
         let lexicon = Lexicon::from_entries(entries, "fixture".into());
@@ -499,7 +548,7 @@ mod tests {
                     for limit in [0, 1, 3, 150] {
                         assert_eq!(
                             search_rhymes(&lexicon, anchor, &filter, limit),
-                            search_rhymes_impl(&lexicon, anchor, &filter, limit, false),
+                            search_rhymes_impl(&lexicon, anchor, &filter, limit, false, &|| false),
                             "{anchor}/{filter:?}/{limit}"
                         );
                     }
@@ -514,8 +563,19 @@ mod tests {
     #[ignore = "requires the user's local Rhymes installation; compares old and indexed search"]
     fn local_index_matches_scan_and_reports_timings() {
         let started = std::time::Instant::now();
-        let lexicon = Lexicon::load_rhymes(std::path::Path::new("Rhymes 3")).unwrap();
-        println!("Import and index: {:?}", started.elapsed());
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("index");
+        let load = || Lexicon::load_cached(std::path::Path::new("Rhymes 3"), Some(&cache)).unwrap();
+        let lexicon = load();
+        println!(
+            "Import and index: {:?}, cache {} bytes",
+            started.elapsed(),
+            cache.metadata().unwrap().len()
+        );
+        drop(lexicon);
+        let started = std::time::Instant::now();
+        let lexicon = load();
+        println!("Warm import: {:?}", started.elapsed());
         for anchor in [
             "спеша",
             "нами",
@@ -528,7 +588,7 @@ mod tests {
         ] {
             let filter = SearchFilter::default();
             let started = std::time::Instant::now();
-            let baseline = search_rhymes_impl(&lexicon, anchor, &filter, 150, false);
+            let baseline = search_rhymes_impl(&lexicon, anchor, &filter, 150, false, &|| false);
             let baseline_time = started.elapsed();
             let started = std::time::Instant::now();
             let indexed = search_rhymes(&lexicon, anchor, &filter, 150);
@@ -539,6 +599,29 @@ mod tests {
             );
             assert_eq!(indexed, baseline, "{anchor}");
         }
+    }
+
+    #[test]
+    fn heading_detection_respects_markdown_and_literal_hashes() {
+        let lines = parse_lines("# Песня C#\n__Куплет__\n***Припев***:\nОбычная строка");
+        for (line, title) in lines.iter().zip(["Песня C#", "Куплет", "Припев"]) {
+            assert_eq!(line.section.as_deref(), Some(title));
+            assert!(line.last_word.is_none());
+        }
+        assert!(lines[3].section.is_none());
+    }
+
+    #[test]
+    fn replacement_keeps_dialogue_dash_and_ignores_stray_accent() {
+        let text = "-Всё-таки́!\n\u{301}";
+        let lines = parse_lines(text);
+        let span = lines[0].last_word.clone().unwrap();
+        assert_eq!(&text[span.clone()], "Всё-таки́");
+        assert_eq!(
+            replace_word(text, span, "снова").unwrap(),
+            "-Снова!\n\u{301}"
+        );
+        assert!(lines[1].last_word.is_none());
     }
 
     #[test]
@@ -641,7 +724,7 @@ mod tests {
         .map(|(w, s)| Entry {
             word: w.into(),
             stress: s,
-            part_of_speech: "сущ.".into(),
+            part_of_speech: "сущ.",
         })
         .collect();
         let dictionary = Lexicon::from_entries(entries, "test fixture".into());

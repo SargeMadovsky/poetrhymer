@@ -1,5 +1,5 @@
 ﻿#ifndef AppVersion
-  #define AppVersion "0.1.1"
+  #error Pass /DAppVersion using release/build.ps1
 #endif
 [Setup]
 AppId={{CEAC2846-C9D8-46D7-93C7-8099A312C1E7}

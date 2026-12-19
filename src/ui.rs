@@ -1,5 +1,10 @@
+mod edits;
 mod meter_grid;
+mod safety;
+#[cfg(feature = "smoke")]
+mod smoke;
 
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::{
     collections::BTreeSet,
     ops::Range,
@@ -16,7 +21,9 @@ use crate::{
 };
 
 const SAMPLE: &str = "[Куплет 1]\n«Где ты был, Семён Петрович?»\nТот ответил не спеша:\n«Поле было. Я работал.\nЗаготовил фуража».\n";
+#[cfg(feature = "smoke")]
 const FORMAT_DRAFT: &str = "# «Тракторист Семён Петров»\n\n**Куплет 1**\nНа рассвете над **полями**  \nИ выходит вместе с *нами*\\\n\n***Припев***\nПой!\n";
+#[cfg(feature = "smoke")]
 const FORMATTED_DRAFT: &str =
     "[Куплет 1]\nНа рассвете над полями\nИ выходит вместе с нами\n\n[Припев]\nПой!\n";
 const ACCENT: Color32 = Color32::from_rgb(236, 188, 129);
@@ -42,7 +49,7 @@ struct Selection {
 }
 
 enum Background {
-    Stress(u64, Arc<stress::Analysis>, Arc<meter::Analysis>),
+    Stress(u64, Arc<stress::Analysis>, Option<Arc<meter::Analysis>>),
     Dictionary(u64, Result<(Arc<Lexicon>, Vec<String>), String>),
     Search(u64, Vec<core::Candidate>),
     UpdateCheck(Result<Option<crate::updater::Manifest>, String>),
@@ -75,6 +82,7 @@ pub struct PoetApp {
     _history_temp: Option<tempfile::TempDir>,
     document_id: String,
     history_error: Option<String>,
+    fallback_revision: Option<PathBuf>,
     show_history: bool,
     history_all: bool,
     history_limit: usize,
@@ -89,8 +97,9 @@ pub struct PoetApp {
     meter_analysis: Option<Arc<meter::Analysis>>,
     stress_marks: Vec<stress::Mark>,
     stress_text: String,
+    parsed: Arc<Vec<core::LineInfo>>,
     stress_analysis: Option<Arc<stress::Analysis>>,
-    stress_ticket: u64,
+    stress_ticket: Arc<AtomicU64>,
     stress_due: Option<Instant>,
     stress_loading: bool,
     stress_selected: Option<usize>,
@@ -127,7 +136,7 @@ pub struct PoetApp {
     dictionary_loading: bool,
     dictionary_ticket: u64,
     show_dictionary: bool,
-    search_ticket: u64,
+    search_ticket: Arc<AtomicU64>,
     search_loading: bool,
     search_due: Option<Instant>,
     tx: mpsc::Sender<Background>,
@@ -135,6 +144,14 @@ pub struct PoetApp {
     status: String,
     status_is_error: bool,
     autosave_due: Option<Instant>,
+    typing_due: Option<Instant>,
+    typing_started: Instant,
+    recovery_choice: Option<(history::Summary, DocumentState)>,
+    opening: Option<safety::Opening>,
+    save_conflict: Option<(PathBuf, Option<String>)>,
+    confirm_recovered: bool,
+    exit_error: Option<String>,
+    closing: Option<mpsc::Receiver<Result<(), String>>>,
     pending_action: Option<PendingAction>,
     allow_close: bool,
     requested_cursor: Option<usize>,
@@ -152,15 +169,19 @@ pub struct PoetApp {
     show_updates: bool,
     updates_button_rect: Option<egui::Rect>,
     smoke_test: bool,
+    #[cfg(feature = "smoke")]
     smoke_stage: u8,
+    #[cfg(feature = "smoke")]
     smoke_started: Instant,
 }
 
 impl PoetApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, incoming: Option<restart::Incoming>) -> Self {
-        configure_style(&cc.egui_ctx);
-        let smoke_test = std::env::args().any(|arg| arg == "--smoke-test");
-        let handoff = incoming.as_ref().map(|incoming| incoming.payload.clone());
+    pub fn new(ctx: &egui::Context, mut incoming: Option<restart::Incoming>) -> Self {
+        configure_style(ctx);
+        let smoke_test = crate::smoke_test();
+        let handoff = incoming
+            .as_mut()
+            .and_then(|incoming| incoming.payload.take());
         let recovery = if let Some(payload) = &handoff {
             Some(payload.session.clone())
         } else if smoke_test {
@@ -190,7 +211,8 @@ impl PoetApp {
             .as_ref()
             .map(|dir| dir.path().to_owned())
             .unwrap_or_else(|| storage::data_directory().join("history"));
-        let repaint = cc.egui_ctx.clone();
+        let repaint = ctx.clone();
+        let mut recovery_choice = None;
         let fallback_path = session.file_path.clone();
         let (history, document_id, file_path, history_error) =
             match history::History::open(history_path, move || repaint.request_repaint()) {
@@ -201,13 +223,25 @@ impl PoetApp {
                             payload.session.file_path.clone(),
                         )
                     } else if let Some((summary, snapshot)) = previous {
-                        session.text = snapshot.text;
-                        session.document_title = snapshot.title;
-                        session.rhyme_links = snapshot.rhyme_links;
-                        session.stress_marks = snapshot.stress_marks;
-                        session.meter_overrides = snapshot.meter_overrides;
-                        recovered = true;
-                        (summary.document, summary.path)
+                        if recovered
+                            && (session.text != snapshot.text
+                                || session.document_title != snapshot.title
+                                || session.file_path != summary.path
+                                || session.stress_marks != snapshot.stress_marks
+                                || session.meter_overrides != snapshot.meter_overrides
+                                || session.rhyme_links != snapshot.rhyme_links)
+                        {
+                            recovery_choice = Some((summary, snapshot));
+                            (history::new_document(), fallback_path.clone())
+                        } else {
+                            session.text = snapshot.text;
+                            session.document_title = snapshot.title;
+                            session.rhyme_links = snapshot.rhyme_links;
+                            session.stress_marks = snapshot.stress_marks;
+                            session.meter_overrides = snapshot.meter_overrides;
+                            recovered = true;
+                            (summary.document, summary.path)
+                        }
                     } else {
                         (history::new_document(), fallback_path.clone())
                     };
@@ -228,6 +262,7 @@ impl PoetApp {
             _history_temp: history_temp,
             document_id,
             history_error,
+            fallback_revision: None,
             show_history: false,
             history_all: false,
             history_limit: 200,
@@ -250,9 +285,10 @@ impl PoetApp {
             meter_overrides: session.meter_overrides,
             meter_analysis: None,
             stress_marks: session.stress_marks,
+            parsed: Arc::new(core::parse_lines(&session.text)),
             stress_text: session.text.clone(),
             stress_analysis: None,
-            stress_ticket: 0,
+            stress_ticket: Default::default(),
             stress_due: None,
             stress_loading: false,
             stress_selected: None,
@@ -286,7 +322,7 @@ impl PoetApp {
             dictionary_loading: false,
             dictionary_ticket: 0,
             show_dictionary: false,
-            search_ticket: 0,
+            search_ticket: Default::default(),
             search_loading: false,
             search_due: None,
             tx,
@@ -298,6 +334,14 @@ impl PoetApp {
             },
             status_is_error: false,
             autosave_due: None,
+            typing_due: None,
+            typing_started: Instant::now(),
+            opening: None,
+            save_conflict: None,
+            exit_error: None,
+            closing: None,
+            recovery_choice,
+            confirm_recovered: false,
             pending_action: None,
             allow_close: false,
             requested_cursor: None,
@@ -315,7 +359,9 @@ impl PoetApp {
             show_updates: false,
             updates_button_rect: None,
             smoke_test,
+            #[cfg(feature = "smoke")]
             smoke_stage: 0,
+            #[cfg(feature = "smoke")]
             smoke_started: Instant::now(),
         };
         if let Some(payload) = handoff {
@@ -328,14 +374,17 @@ impl PoetApp {
         } else if recovered {
             app.restore_recovered_document(app.snapshot(), app.file_path.clone());
         }
-        app.rhyme_links.retain(|link| link.is_valid(&app.text));
+        app.rhyme_links
+            .retain(|link| link.matches_lines(&app.text, &app.parsed));
         stress::retain_valid(&app.text, &mut app.stress_marks);
         meter::retain_valid(&app.text, &mut app.meter_overrides);
-        if app.incoming_restart.is_some() {
+        if cfg!(test) || app.incoming_restart.is_some() {
             return app;
         }
-        app.record_revision("Начало сессии");
-        if std::env::args().any(|arg| arg == "--smoke-restart") {
+        if !recovered {
+            app.record_revision("Начало сессии");
+        }
+        if smoke_test && std::env::args().any(|arg| arg == "--smoke-restart") {
             return app;
         }
         app.schedule_stress();
@@ -344,150 +393,11 @@ impl PoetApp {
                 app.select_word(at);
             }
         }
-        app.load_dictionary(&cc.egui_ctx);
+        app.load_dictionary(ctx);
         if !smoke_test {
-            app.check_updates(&cc.egui_ctx);
+            app.check_updates(ctx);
         }
         app
-    }
-
-    fn smoke_restart(&mut self, ctx: &egui::Context) {
-        if self.smoke_stage == 2 {
-            return;
-        }
-        let directory = storage::app_directory();
-        let result = (|| -> Result<(), String> {
-            if std::env::args().any(|arg| arg == "--smoke-restart-child") {
-                let expected: restart::Payload = serde_json::from_slice(
-                    &std::fs::read(directory.join("expected.json")).map_err(|e| e.to_string())?,
-                )
-                .map_err(|e| e.to_string())?;
-                if serde_json::to_value(self.recovery_session()).unwrap()
-                    != serde_json::to_value(&expected.session).unwrap()
-                    || self.saved_text != expected.saved_text
-                    || self.saved_title != expected.saved_title
-                    || self.document_id != expected.document_id
-                    || self.requested_cursor != expected.cursor
-                    || serde_json::to_value(&self.undo).unwrap()
-                        != serde_json::to_value(&expected.undo).unwrap()
-                    || serde_json::to_value(&self.redo).unwrap()
-                        != serde_json::to_value(&expected.redo).unwrap()
-                    || !self.is_dirty()
-                {
-                    let actual = restart::Payload {
-                        session: self.recovery_session(),
-                        document_id: self.document_id.clone(),
-                        saved_text: self.saved_text.clone(),
-                        saved_title: self.saved_title.clone(),
-                        undo: self.undo.clone(),
-                        redo: self.redo.clone(),
-                        cursor: self.requested_cursor,
-                    };
-                    let _ = std::fs::write(
-                        directory.join("actual.json"),
-                        serde_json::to_vec(&actual).unwrap(),
-                    );
-                    return Err(
-                        "session/baseline/undo/cursor transfer mismatch (see actual.json)".into(),
-                    );
-                }
-                if storage::read_text(self.file_path.as_ref().unwrap())? != "Оригинал\n" {
-                    return Err("restart saved the document without consent".into());
-                }
-                // Ensure the child can still save to the original path, only on explicit Save.
-                if !self.save(false) || self.is_dirty() {
-                    return Err("explicit save after restart failed".into());
-                }
-                if storage::read_text(self.file_path.as_ref().unwrap())? != self.text {
-                    return Err("explicit save wrote the wrong file".into());
-                }
-                Ok(())
-            } else {
-                if self.smoke_stage != 0 {
-                    return Err(self.update_message.clone());
-                }
-                let original = directory.join("original.txt");
-                storage::write_text(&original, "Оригинал\n")?;
-                self.replace_document("Оригинал\n".into(), Some(original));
-                self.text = "Не спеша\nФуража\n".into();
-                self.document_title = Some("Несохранённая песня".into());
-                self.after_document_change("Правка до перезапуска");
-                self.rhyme_links
-                    .push(core::RhymeLink::new(&self.text, 1, Some(0), "спеша".into()).unwrap());
-                self.stress_marks.push(stress::Mark {
-                    start: self.text.find("Фуража").unwrap(),
-                    word: "Фуража".into(),
-                    vowel: Some(2),
-                });
-                self.meter_overrides.push(meter::Override {
-                    scope: meter::Scope::Line,
-                    start: 0,
-                    guard: Some("Не спеша".into()),
-                    choice: meter::Choice::Regular(meter::Meter::Iamb),
-                    feet: Some(2),
-                });
-                self.editor_tab = EditorTab::Meter;
-                self.compact_rhymes = true;
-                self.undo = vec![self.snapshot()];
-                self.redo = vec![self.snapshot()];
-                self.record_revision("Разметка до перезапуска");
-                self.request_action(PendingAction::Restart, ctx);
-                if !matches!(self.pending_action, Some(PendingAction::Restart))
-                    || self.restart_state.is_some()
-                {
-                    return Err("dirty restart did not ask to save".into());
-                }
-                self.pending_action = None; // Cancel leaves the editor intact.
-                if !self.is_dirty() {
-                    return Err("cancel cleared dirty state".into());
-                }
-                // Simulate self-replace, which relocates the running EXE on Windows.
-                let executable = self.restart_executable.clone()?;
-                let replacement = directory.join("replacement.exe");
-                std::fs::copy(&executable, &replacement).map_err(|e| e.to_string())?;
-                self_replace::self_replace(&replacement).map_err(|e| e.to_string())?;
-                let cursor_id = egui::Id::new("restart-test-cursor");
-                let mut cursor_state =
-                    egui::TextEdit::load_state(ctx, cursor_id).unwrap_or_default();
-                cursor_state
-                    .cursor
-                    .set_char_range(Some(egui::text::CCursorRange::one(
-                        egui::text::CCursor::new(5),
-                    )));
-                cursor_state.store(ctx, cursor_id);
-                self.poem_editor_id = Some(cursor_id);
-                let expected = restart::Payload {
-                    session: self.recovery_session(),
-                    document_id: self.document_id.clone(),
-                    saved_text: self.saved_text.clone(),
-                    saved_title: self.saved_title.clone(),
-                    undo: self.undo.clone(),
-                    redo: self.redo.clone(),
-                    cursor: Some(5),
-                };
-                std::fs::write(
-                    directory.join("expected.json"),
-                    serde_json::to_vec(&expected).unwrap(),
-                )
-                .map_err(|e| e.to_string())?;
-                self.request_action(PendingAction::Restart, ctx);
-                let action = self
-                    .pending_action
-                    .take()
-                    .ok_or("second save prompt missing")?;
-                self.execute_action(action, ctx); // Continue without saving.
-                self.smoke_stage = 1;
-                return Ok(());
-            }
-        })();
-        if std::env::args().any(|arg| arg == "--smoke-restart-child") || result.is_err() {
-            let report = match result { Ok(()) => "PASS: restart after self-replace, unsaved UTF-8 text/title/annotations/baseline/undo/redo, save prompt/cancel, explicit save to original".into(), Err(e) => format!("FAIL: {e}") };
-            let _ = std::fs::write(directory.join("restart-result.txt"), report);
-            self.smoke_stage = 2;
-            self.allow_close = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
-        ctx.request_repaint_after(Duration::from_millis(50));
     }
 
     fn start_restart(&mut self, ctx: &egui::Context) {
@@ -636,10 +546,41 @@ impl PoetApp {
     }
 
     fn record_revision(&mut self, reason: &str) {
+        self.typing_due = None;
         let snapshot = self.snapshot();
-        if let Some(history) = &mut self.history {
-            history.record(&self.document_id, snapshot, self.file_path.clone(), reason);
-        }
+        let error = if let Some(history) = &mut self.history {
+            match history.record(&self.document_id, snapshot, self.file_path.clone(), reason) {
+                Ok(()) => return,
+                Err(error) => error,
+            }
+        } else {
+            "История недоступна".to_owned()
+        };
+        // A large document or an offline history should not produce a new
+        // 64+ MiB file on each keystroke. Rotate one emergency copy per draft.
+        let result = if self.smoke_test {
+            "Тестовая сессия".to_owned()
+        } else {
+            let session = self.recovery_session();
+            let saved = if let Some(path) = &self.fallback_revision {
+                serde_json::to_string(&session)
+                    .map_err(|e| e.to_string())
+                    .and_then(|text| storage::write_text(path, &text))
+                    .map(|()| path.clone())
+            } else {
+                storage::archive_session(&session)
+            };
+            match saved {
+                Ok(path) => {
+                    let msg = format!("Копия: {}", path.display());
+                    self.fallback_revision = Some(path);
+                    msg
+                }
+                Err(e) => format!("Резервная запись не удалась: {e}"),
+            }
+        };
+        self.history_error = Some(format!("{error}. {result}"));
+        self.set_status(format!("{error}. {result}"), true);
     }
 
     fn receive_history(&mut self) {
@@ -729,17 +670,17 @@ impl PoetApp {
                                 .id_salt("revision_list")
                                 .max_height(height)
                                 .show(ui, |ui| {
-                                    let entries: Vec<_> = self
+                                    let mut entries = self
                                         .history_entries
                                         .iter()
                                         .filter(|entry| {
                                             self.history_all || entry.document == self.document_id
                                         })
-                                        .collect();
-                                    if entries.is_empty() {
+                                        .peekable();
+                                    if entries.peek().is_none() {
                                         ui.label("Список пока пуст. Обновите после записи правок.");
                                     }
-                                    for entry in entries.iter().take(self.history_limit) {
+                                    for entry in entries.by_ref().take(self.history_limit) {
                                         let label = format!(
                                             "{} · {}\n{} · {} знаков",
                                             revision_date(entry.time),
@@ -761,7 +702,7 @@ impl PoetApp {
                                             }
                                         }
                                     }
-                                    if entries.len() > self.history_limit
+                                    if entries.next().is_some()
                                         && ui.button("Показать ещё 200").clicked()
                                     {
                                         self.history_limit += 200;
@@ -929,14 +870,19 @@ impl PoetApp {
         self.invalidate_search();
         let folder = PathBuf::from(self.dictionary_folder.trim());
         let ticket = self.dictionary_ticket;
+        let cache = if self.smoke_test {
+            self._history_temp.as_ref().unwrap().path().join("index")
+        } else {
+            storage::data_directory().join("rhymes-index-v1.cache")
+        };
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = Lexicon::load_rhymes(&folder).map(|lexicon| {
+            let result = Lexicon::load_cached(&folder, Some(&cache)).map(|lexicon| {
                 let parts = lexicon
                     .entries
                     .iter()
-                    .map(|entry| entry.part_of_speech.as_str())
+                    .map(|entry| entry.part_of_speech)
                     .filter(|part| !part.is_empty())
                     .collect::<BTreeSet<_>>()
                     .into_iter()
@@ -951,7 +897,7 @@ impl PoetApp {
     }
 
     fn invalidate_search(&mut self) {
-        self.search_ticket += 1;
+        self.search_ticket.fetch_add(1, Relaxed);
         self.search_loading = false;
         self.search_due = None;
         self.candidates.clear();
@@ -973,7 +919,9 @@ impl PoetApp {
         if self.selection.is_none() || self.anchor.trim().is_empty() {
             return;
         }
-        let ticket = self.search_ticket;
+        let generation = self.search_ticket.clone();
+        let ticket = generation.load(Relaxed);
+        let obsolete = move || generation.load(Relaxed) != ticket;
         let anchor = self.anchor.trim();
         let anchor = saved_anchor_stress(&self.text, self.anchor_line, anchor, &self.stress_marks)
             .map_or_else(
@@ -988,7 +936,10 @@ impl PoetApp {
         let ctx = ctx.clone();
         self.search_loading = true;
         std::thread::spawn(move || {
-            let candidates = core::search_rhymes(&lexicon, &anchor, &filter, 150);
+            let candidates = core::cancellable_search(&lexicon, &anchor, &filter, 150, &obsolete);
+            if obsolete() {
+                return;
+            }
             let _ = tx.send(Background::Search(ticket, candidates));
             ctx.request_repaint();
         });
@@ -997,8 +948,10 @@ impl PoetApp {
     fn receive_background(&mut self) {
         while let Ok(message) = self.rx.try_recv() {
             match message {
-                Background::Stress(ticket, analysis, metrical) if ticket == self.stress_ticket => {
-                    self.meter_analysis = Some(metrical);
+                Background::Stress(ticket, analysis, metrical)
+                    if ticket == self.stress_ticket.load(Relaxed) =>
+                {
+                    self.meter_analysis = metrical;
                     self.stress_loading = false;
                     self.stress_analysis = Some(analysis);
                 }
@@ -1017,12 +970,13 @@ impl PoetApp {
                         }
                     }
                 }
-                Background::Search(ticket, mut candidates) if ticket == self.search_ticket => {
+                Background::Search(ticket, mut candidates)
+                    if ticket == self.search_ticket.load(Relaxed) =>
+                {
                     self.search_loading = false;
                     if let Some(selection) = &self.selection {
-                        candidates.retain(|candidate| {
-                            candidate.word.to_lowercase() != selection.word.to_lowercase()
-                        });
+                        let original = stress::clean(&selection.word).to_lowercase();
+                        candidates.retain(|candidate| candidate.word.to_lowercase() != original);
                     }
                     self.candidates = candidates;
                     self.chosen = None;
@@ -1035,7 +989,10 @@ impl PoetApp {
                             self.update_available = Some(manifest);
                             self.show_updates = true;
                         }
-                        Ok(None) => self.update_message = "Установлена актуальная версия".into(),
+                        Ok(None) => {
+                            self.update_available = None;
+                            self.update_message = "Установлена актуальная версия".into();
+                        }
                         Err(error) => self.update_message = format!("Проверка недоступна: {error}"),
                     }
                 }
@@ -1056,7 +1013,7 @@ impl PoetApp {
     }
 
     fn select_word(&mut self, at: usize) {
-        let lines = core::parse_lines(&self.text);
+        let lines = self.parsed.clone();
         let Some(line) = lines.iter().find(|line| {
             line.last_word
                 .as_ref()
@@ -1076,11 +1033,11 @@ impl PoetApp {
         if let Some(link) = self
             .rhyme_links
             .iter()
-            .find(|link| link.target == line.index && link.is_valid(&self.text))
+            .find(|link| link.target == line.index && link.matches_lines(&self.text, &lines))
         {
             self.anchor = link.word.clone();
             self.anchor_line = link.anchor;
-        } else if let Some(index) = core::suggest_anchor(&self.text, line.index) {
+        } else if let Some(index) = core::suggest_anchor_in(&self.text, &lines, line.index) {
             self.anchor = self.text[lines[index].last_word.clone().unwrap()].to_owned();
             self.anchor_line = Some(index);
         } else {
@@ -1106,26 +1063,57 @@ impl PoetApp {
     }
 
     fn after_document_change(&mut self, reason: &str) {
-        self.after_document_edit(reason, None);
+        self.after_document_edit(reason, None, None);
     }
 
-    fn after_document_edit(&mut self, reason: &str, imported: Option<stress::ImportedPaste>) {
+    fn after_document_edit(
+        &mut self,
+        reason: &str,
+        imported: Option<stress::ImportedPaste>,
+        edit: Option<edits::Edit>,
+    ) {
+        let exact = imported
+            .as_ref()
+            .map(stress::ImportedPaste::range)
+            .or_else(|| edit.map(|e| (e.old, e.end)));
         if let Some(imported) = imported {
             imported.apply(&self.text, &mut self.stress_marks);
+        } else if let Some((old, end)) = &exact {
+            stress::rebase_edit(old.clone(), *end, &mut self.stress_marks);
+            stress::retain_valid(&self.text, &mut self.stress_marks);
         } else {
             stress::rebase(&self.stress_text, &self.text, &mut self.stress_marks);
         }
-        meter::rebase(&self.stress_text, &self.text, &mut self.meter_overrides);
+        meter::rebase_at(
+            &self.stress_text,
+            &self.text,
+            &mut self.meter_overrides,
+            exact,
+        );
+        self.parsed = Arc::new(core::parse_lines(&self.text));
         self.stress_text = self.text.clone();
         self.stress_selected = None;
         self.schedule_stress();
-        self.rhyme_links.retain(|link| link.is_valid(&self.text));
+        self.rhyme_links
+            .retain(|link| link.matches_lines(&self.text, &self.parsed));
         self.revision += 1;
         self.selection = None;
         self.anchor_line = None;
         self.invalidate_search();
         self.autosave_due = Some(Instant::now() + Duration::from_millis(800));
-        self.record_revision(reason);
+        if reason == "Набор / вставка" && self.last_typing.is_some() {
+            let now = Instant::now();
+            if self.typing_due.is_none() {
+                self.typing_started = now;
+            }
+            self.typing_due = Some(
+                (now + Duration::from_millis(450))
+                    .min(self.typing_started + Duration::from_secs(2)),
+            );
+        } else if reason != "Открытие / новый документ" || self.file_path.is_none()
+        {
+            self.record_revision(reason);
+        }
     }
 
     fn snapshot(&self) -> DocumentState {
@@ -1145,6 +1133,7 @@ impl PoetApp {
         self.stress_marks = state.stress_marks;
         self.meter_overrides = state.meter_overrides;
         meter::retain_valid(&self.text, &mut self.meter_overrides);
+        self.parsed = Arc::new(core::parse_lines(&self.text));
         self.stress_text = self.text.clone();
         stress::retain_valid(&self.text, &mut self.stress_marks);
         self.stress_selected = None;
@@ -1156,6 +1145,7 @@ impl PoetApp {
         self.file_path = path;
         self.saved_text = storage::saved_text_after_recovery(&self.text, self.file_path.as_deref());
         self.saved_title = self.document_title.clone();
+        self.confirm_recovered = self.file_path.is_some() && self.is_dirty();
     }
 
     fn format_document(&mut self) {
@@ -1228,7 +1218,9 @@ impl PoetApp {
             .iter()
             .any(|link| link.target == selection.line);
         let old_word = selection.word.clone();
-        let new_word = candidate.word.clone();
+        let new_word = replacement_spelling(&selection.word, candidate).to_owned();
+        let chosen_vowel = core::explicit_stress(&candidate.stressed);
+        let old_span = selection.span.clone();
         let anchor = self.anchor.clone();
         let anchor_line = self.anchor_line;
         match core::replace_word(&self.text, selection.span.clone(), &new_word) {
@@ -1237,6 +1229,22 @@ impl PoetApp {
                 self.text = text;
                 self.push_undo(previous);
                 self.last_typing = None;
+                let end = text_end_after_replacement(&self.stress_text, &self.text, &old_span);
+                stress::rebase_edit(old_span.clone(), end, &mut self.stress_marks);
+                if let Some(vowel) = chosen_vowel {
+                    self.stress_marks.push(stress::Mark {
+                        start: target_start,
+                        word: self.text[target_start..end].to_owned(),
+                        vowel: Some(vowel),
+                    });
+                }
+                meter::rebase_at(
+                    &self.stress_text,
+                    &self.text,
+                    &mut self.meter_overrides,
+                    Some((old_span, end)),
+                );
+                self.stress_text = self.text.clone();
                 self.after_document_change("Замена рифмы");
                 self.requested_cursor = Some(core::byte_to_char(&self.text, target_start));
                 self.select_word(target_start);
@@ -1286,10 +1294,25 @@ impl PoetApp {
     }
 
     fn save_to(&mut self, path: PathBuf) -> bool {
-        match storage::write_text(&path, &self.text) {
+        let current = self.file_path.as_ref() == Some(&path);
+        if self.confirm_recovered && current {
+            self.save_conflict = Some((path, self.saved_text.clone()));
+            return false;
+        }
+        let expected = if current {
+            self.saved_text.clone()
+        } else {
+            None
+        };
+        self.save_checked(path, expected.as_deref())
+    }
+
+    fn save_checked(&mut self, path: PathBuf, expected: Option<&str>) -> bool {
+        match storage::save_document(&path, &self.text, expected) {
             Ok(()) => {
                 self.last_document_folder = path.parent().map(std::path::Path::to_owned);
                 self.file_path = Some(path);
+                self.confirm_recovered = false;
                 self.saved_text = Some(self.text.clone());
                 self.saved_title = self.document_title.clone();
                 self.record_revision("Сохранение файла");
@@ -1297,7 +1320,11 @@ impl PoetApp {
                 self.set_status("Текст сохранён", false);
                 true
             }
-            Err(error) => {
+            Err(storage::SaveError::Changed(disk)) => {
+                self.save_conflict = Some((path, disk));
+                false
+            }
+            Err(storage::SaveError::Io(error)) => {
                 self.set_status(error, true);
                 false
             }
@@ -1313,12 +1340,10 @@ impl PoetApp {
     }
 
     fn execute_action(&mut self, action: PendingAction, ctx: &egui::Context) {
+        self.flush_typing();
         match action {
             PendingAction::Restart => self.start_restart(ctx),
-            PendingAction::Close => {
-                self.allow_close = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
+            PendingAction::Close => self.finish_close(ctx),
             PendingAction::New => self.replace_document(String::new(), None),
             PendingAction::CopyRevision(snapshot) => {
                 self.replace_document(snapshot.text.clone(), None);
@@ -1332,35 +1357,15 @@ impl PoetApp {
                 );
             }
             PendingAction::Open(path) => match storage::read_text(&path) {
-                Ok(text) => {
-                    self.recent_files.retain(|recent| recent != &path);
-                    self.recent_files.insert(0, path.clone());
-                    self.recent_files.truncate(5);
-                    let metadata = self
-                        .history
-                        .as_ref()
-                        .map(|history| history.file_metadata(path.clone(), text.clone()))
-                        .transpose();
-                    self.replace_document(text, Some(path));
-                    match metadata {
-                        Ok(Some(Some(state))) => {
-                            self.restore_snapshot(state);
-                            self.saved_title = self.document_title.clone();
-                            self.record_revision("Восстановление разметки файла");
-                        }
-                        Err(error) => self.set_status(
-                            format!("Файл открыт, но разметка из истории недоступна: {error}"),
-                            true,
-                        ),
-                        _ => {}
-                    }
-                }
+                Ok(text) => self.begin_open(path, text),
                 Err(error) => self.set_status(error, true),
             },
         }
     }
 
     fn replace_document(&mut self, text: String, path: Option<PathBuf>) {
+        self.confirm_recovered = false;
+        self.fallback_revision = None;
         self.find = Default::default();
         self.stress_marks.clear();
         self.meter_overrides.clear();
@@ -1455,7 +1460,7 @@ impl PoetApp {
                                 egui::Button::new(RichText::new("Сохранить").color(CANVAS))
                                     .fill(ACCENT),
                             )
-                            .on_hover_text("Ctrl+S")
+                            .on_hover_text("Ctrl+S · Сохранить как… Ctrl+Shift+S")
                             .clicked()
                         {
                             self.save(false);
@@ -1550,7 +1555,7 @@ impl PoetApp {
                 ui.add_space(20.0);
                 ui.label(RichText::new("Структура").size(17.0).strong().color(MUTED));
                 ui.add_space(14.0);
-                let lines = core::parse_lines(&self.text);
+                let lines = self.parsed.clone();
                 let sections: Vec<_> = lines
                     .iter()
                     .filter_map(|line| {
@@ -1590,7 +1595,12 @@ impl PoetApp {
 
     fn rhyme_panel(&mut self, ctx: &egui::Context) {
         egui::SidePanel::right("rhymes").default_width(335.0).width_range(290.0..=460.0).frame(egui::Frame::new().fill(PANEL).inner_margin(16)).show(ctx, |ui| {
-            ui.add_space(18.0);
+            let reserve=if self.chosen.is_some(){320.}else{185.};
+            egui::ScrollArea::vertical().id_salt("rhyme_settings")
+                .max_height((ui.available_height()-reserve).max(120.))
+                .auto_shrink([false,true])
+                .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y=4.;
             ui.label(RichText::new("Рифмы").font(verse_font(25.0)));
             ui.separator();
             ui.add_space(6.0);
@@ -1609,11 +1619,13 @@ impl PoetApp {
                 return;
             };
             ui.horizontal(|ui| {
-                ui.label(RichText::new("ЗАМЕНИТЬ").size(10.0).color(MUTED));
+                ui.label(RichText::new("ЗАМЕНИТЬ").size(12.0).color(MUTED));
                 ui.label(RichText::new(&selection.word).size(18.0).color(ACCENT).strong());
             });
-            let line_syllables = core::parse_lines(&self.text).get(selection.line).map_or(0, |line| line.syllables);
-            ui.label(RichText::new(core::line_label(&self.text, selection.line)).color(MUTED).size(12.0));
+            let lines=self.parsed.clone();
+            let numbers = core::verse_numbers(&self.text, &lines);
+            let line_syllables = lines.get(selection.line).map_or(0, |line| line.syllables);
+            ui.label(RichText::new(core::line_label(&numbers, selection.line)).color(MUTED).size(12.0));
             ui.label(RichText::new(format!("Слоги: в слове {} · в строке {}", core::syllables(&selection.word), line_syllables)).color(MUTED).size(12.0));
             let selected_line = selection.line;
             ui.add_space(15.0);
@@ -1629,7 +1641,7 @@ impl PoetApp {
                 }
             });
             ui.label("Рифма к слову");
-            if ui.add(egui::TextEdit::singleline(&mut self.anchor).desired_width(f32::INFINITY).hint_text("Например, спеша́")).changed() {
+            if ui.add(egui::TextEdit::singleline(&mut self.anchor).id("rhyme_anchor".into()).desired_width(f32::INFINITY).hint_text("Например, спеша́")).changed() {
                 self.anchor_line = None;
                 self.remember_anchor();
                 self.schedule_search();
@@ -1665,14 +1677,14 @@ impl PoetApp {
             let mut anchor_choice = None;
             egui::ComboBox::from_id_salt("anchor_line")
                 .width(ui.available_width() - 8.0)
-                .selected_text(self.anchor_line.map(|line| format!("Из {}", core::line_label(&self.text, line))).unwrap_or_else(|| "Выбрать строку-опору".into()))
+                .selected_text(self.anchor_line.map(|line| format!("Из {}", core::line_label(&numbers, line))).unwrap_or_else(|| "Выбрать строку-опору".into()))
                 .show_ui(ui, |ui| {
-                    for line in core::parse_lines(&self.text) {
+                    for line in lines.iter() {
                         if line.index == selected_line { continue }
-                        if let Some(span) = line.last_word {
-                            let word = self.text[span].to_owned();
-                            if ui.selectable_label(self.anchor_line == Some(line.index), format!("{} · {}", core::line_label(&self.text, line.index), word)).clicked() {
-                                anchor_choice = Some((line.index, word));
+                        if let Some(span) = &line.last_word {
+                            let word = &self.text[span.clone()];
+                            if ui.selectable_label(self.anchor_line == Some(line.index), format!("{} · {}", core::line_label(&numbers, line.index), word)).clicked() {
+                                anchor_choice = Some((line.index, word.to_owned()));
                             }
                         }
                     }
@@ -1684,7 +1696,7 @@ impl PoetApp {
                 self.schedule_search();
             }
             if let Some(index) = self.anchor_line {
-                if let Some(line) = core::parse_lines(&self.text).get(index) {
+                if let Some(line) = lines.get(index) {
                     ui.label(RichText::new(self.text[line.span.clone()].trim()).small().color(MUTED));
                 }
             }
@@ -1710,6 +1722,8 @@ impl PoetApp {
             ui.add_space(12.0);
             ui.separator();
             ui.add_space(8.0);
+            });
+            if self.selection.is_none(){return;}
             let visible_count = self.candidates.iter().filter(|candidate| !self.closer_only || candidate.score >= 120).count();
             if self.dictionary_loading {
                 ui.horizontal(|ui| { ui.spinner(); ui.label("Подготавливаем словарь Rhymes…"); });
@@ -1745,13 +1759,16 @@ impl PoetApp {
             .and_then(|index| self.candidates.get(index))
             .and_then(|candidate| {
                 self.selection.as_ref().and_then(|selection| {
-                    core::replace_word(&self.text, selection.span.clone(), &candidate.word)
-                        .ok()
-                        .and_then(|text| {
-                            core::parse_lines(&text)
-                                .get(selection.line)
-                                .map(|line| text[line.span.clone()].trim().to_owned())
-                        })
+                    let line = &self.parsed.get(selection.line)?.span;
+                    let span = selection.span.start.checked_sub(line.start)?
+                        ..selection.span.end.checked_sub(line.start)?;
+                    core::replace_word(
+                        self.text.get(line.clone())?,
+                        span,
+                        replacement_spelling(&selection.word, candidate),
+                    )
+                    .ok()
+                    .map(|text| text.trim().to_owned())
                 })
             });
         // Measure and allocate the real footer first; no empty fixed-height reserve.
@@ -1765,10 +1782,10 @@ impl PoetApp {
                 )
                 .show_separator_line(true)
                 .show_inside(ui, |ui| {
-                    ui.label(RichText::new("ПРЕДПРОСМОТР").size(10.0).color(MUTED));
+                    ui.label(RichText::new("ПРЕДПРОСМОТР").size(12.0).color(MUTED));
                     egui::ScrollArea::vertical()
                         .id_salt("rhyme_preview_text")
-                        .max_height(80.0)
+                        .max_height(60.0)
                         .min_scrolled_height(0.0)
                         .show(ui, |ui| {
                             ui.label(RichText::new(&preview).size(17.0).color(ACCENT));
@@ -1788,6 +1805,7 @@ impl PoetApp {
         let reveal = std::mem::take(&mut self.reveal_candidate);
         egui::ScrollArea::vertical()
             .id_salt(("rhyme_results", compact))
+            .animated(false)
             .auto_shrink([false, false])
             .min_scrolled_height(0.0)
             .max_height(ui.available_height().max(1.0))
@@ -1798,38 +1816,14 @@ impl PoetApp {
                             continue;
                         }
                         let selected = self.chosen == Some(index);
-                        let response = if compact {
-                            // Lay out each complete word before flowing the buttons, so a
-                            // narrow remainder never turns a word into a vertical column.
-                            let width = (ui.max_rect().width() - 12.0).max(1.0);
-                            let galley = ui.fonts(|fonts| {
-                                fonts.layout(
-                                    candidate.stressed.clone(),
-                                    FontId::proportional(15.0),
-                                    INK,
-                                    width,
-                                )
-                            });
-                            ui.add(
-                                egui::Button::new(galley)
-                                    .min_size(egui::vec2(24.0, 28.0))
-                                    .selected(selected),
-                            )
-                        } else {
-                            ui.add_sized(
-                                [ui.available_width(), 32.0],
-                                egui::Button::new(RichText::new(&candidate.stressed).size(17.0))
-                                    .wrap()
-                                    .selected(selected),
-                            )
-                        }
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(format!(
-                            "{} · {} слогов · {}",
-                            candidate.stressed, candidate.syllables, candidate.part_of_speech
-                        ));
+                        let response = rhyme_button(ui, candidate, compact, selected)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!(
+                                "{} · {} слогов · {}",
+                                candidate.stressed, candidate.syllables, candidate.part_of_speech
+                            ));
                         if selected && reveal {
-                            response.scroll_to_me(None);
+                            response.scroll_to_me(Some(egui::Align::Center));
                         }
                         if response.clicked() {
                             self.chosen = Some(index);
@@ -1851,7 +1845,7 @@ impl PoetApp {
     }
 
     fn schedule_stress(&mut self) {
-        self.stress_ticket += 1;
+        self.stress_ticket.fetch_add(1, Relaxed);
         self.stress_analysis = None;
         self.meter_analysis = None;
         self.stress_loading = false;
@@ -1861,21 +1855,29 @@ impl PoetApp {
 
     fn start_stress(&mut self, ctx: &egui::Context) {
         self.stress_due = None;
-        let ticket = self.stress_ticket;
+        let generation = self.stress_ticket.clone();
+        let ticket = generation.load(Relaxed);
+        let obsolete = move || generation.load(Relaxed) != ticket;
         let text = self.text.clone();
+        let lines = self.parsed.clone();
         let marks = self.stress_marks.clone();
+        let need_meter = self.editor_tab == EditorTab::Meter;
         let lexicon = self.lexicon.clone();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         self.stress_loading = true;
         std::thread::spawn(move || {
-            let analysis = stress::analyze(&text, &marks, lexicon.as_deref());
-            let metrical = meter::analyze(&text, &analysis);
-            let _ = tx.send(Background::Stress(
-                ticket,
-                Arc::new(analysis),
-                Arc::new(metrical),
-            ));
+            let analysis =
+                stress::analyze_until(&text, &lines, &marks, lexicon.as_deref(), &obsolete);
+            if obsolete() {
+                return;
+            }
+            let metrical = need_meter
+                .then(|| Arc::new(meter::analyze_until(&text, &lines, &analysis, &obsolete)));
+            if obsolete() {
+                return;
+            }
+            let _ = tx.send(Background::Stress(ticket, Arc::new(analysis), metrical));
             ctx.request_repaint();
         });
     }
@@ -1915,6 +1917,7 @@ impl PoetApp {
             self.text.replace_range(token.span, &word);
             stress::rebase(&self.stress_text, &self.text, &mut self.stress_marks);
             meter::rebase(&self.stress_text, &self.text, &mut self.meter_overrides);
+            self.parsed = Arc::new(core::parse_lines(&self.text));
             self.stress_text = self.text.clone();
         }
         self.stress_marks.push(stress::Mark { start, word, vowel });
@@ -2443,7 +2446,8 @@ impl PoetApp {
                 if let Some(cursor) = self.requested_cursor.take() {
                     focus_poem_cursor(ctx, editor_id, cursor);
                 }
-                let previous = self.snapshot();
+                let previous_title = self.document_title.clone();
+#[cfg(feature="smoke")]
                 if self.smoke_test && matches!(self.smoke_stage, 6 | 8 | 10) {
                     let mut state = egui::TextEdit::load_state(ctx, editor_id).unwrap_or_default();
                     let count = self.text.chars().count();
@@ -2477,7 +2481,7 @@ impl PoetApp {
                 let mut pasted = false;
                 let mut pasted_accents = false;
                 let mut paste_bytes = None;
-                if editor_focused {
+                if editor_focused && ctx.input(|input| input.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))) {
                     let range = egui::TextEdit::load_state(ctx, editor_id)
                         .and_then(|state| state.cursor.char_range())
                         .map(|range| range.primary.index.min(range.secondary.index)..range.primary.index.max(range.secondary.index));
@@ -2516,12 +2520,13 @@ impl PoetApp {
                 let inline_meter = self.editor_tab == EditorTab::Meter;
                 let hide_accents = self.editor_tab == EditorTab::Format;
                 let mut layouter = |ui: &egui::Ui, text: &str, wrap_width: f32| {
-                    let mut job = layout_poem(text, selected.as_ref(), inline_meter);
+                    let mut job = if text==analyzed_text { layout_parsed(text,selected.as_ref(),inline_meter,&self.parsed) }
+                        else {layout_poem(text,selected.as_ref(),inline_meter)};
                     for part in &mut job.sections {
                         if part.format.font_id.size == 21.0 { part.format.font_id = verse_font(21.0); }
                     }
                     if text == analyzed_text { if let Some(analysis) = &stress_highlights { highlight_unresolved(&mut job, analysis); } }
-                    if text == previous.text { find.highlight(&mut job); }
+                    if text == analyzed_text { find.highlight(&mut job); }
                     job.wrap.max_width = if inline_meter { f32::INFINITY } else { wrap_width };
                     compact_written_accents(&mut job);
                     ui.fonts(|fonts| fonts.layout_job(job))
@@ -2529,6 +2534,7 @@ impl PoetApp {
                 let mut clicked_position = None;
                 let mut stress_hit = None;
                 let mut changed = false;
+                let mut edit=None;
                 let editor_width = (ui.available_width() - 40.0).max(80.0);
                 let mut meter_hit = None;
                 let scroll_output = egui::ScrollArea::new([inline_meter, true])
@@ -2538,7 +2544,7 @@ impl PoetApp {
                         ui.horizontal_top(|ui| {
                         ui.add_space(26.0);
                         let command_start = ctx.output(|output| output.commands.len());
-                        let output = egui::TextEdit::multiline(&mut self.text)
+                        let output = egui::TextEdit::multiline(&mut edits::Buffer{text:&mut self.text,edit:&mut edit})
                             .id(editor_id)
                             .font(FontId::proportional(21.0))
                             .desired_width(if inline_meter { editor_width } else { f32::INFINITY })
@@ -2573,20 +2579,21 @@ impl PoetApp {
                                 stress_hit = paint_stresses(ui, &output.galley, output.galley_pos, &output.response, analysis);
                             }
                         }
+                        let lines=if self.text==self.stress_text { self.parsed.clone() } else {Arc::new(core::parse_lines(&self.text))};
                         if let Some(range)=output.cursor_range {
                             let byte=core::char_to_byte(&self.text,range.primary.ccursor.index);
-                            if let Some(line)=core::parse_lines(&self.text).iter().find(|line|line.span.start<=byte && byte<=line.span.end) {
+                            if let Some(line)=lines.iter().find(|line|line.span.start<=byte && byte<=line.span.end) {
                                 if self.meter_line!=Some(line.index) {self.meter_line=Some(line.index);ctx.request_repaint();}
                             }
                         }
-                        let numbers = core::verse_numbers(&self.text);
+                        let numbers = core::verse_numbers(&self.text, &lines);
                         // Track the section at the top reading edge, including wrapped lines.
                         // Include the first line's height: the scroll clip can start
                         // above the text padding even when its heading is at the top.
                         let reading_y = ui.clip_rect().top().max(output.galley_pos.y) + 32.0;
                         let cursor = output.galley.cursor_from_pos(egui::vec2(0.0, reading_y - output.galley_pos.y));
                         let byte = core::char_to_byte(&self.text, cursor.ccursor.index);
-                        let section = core::parse_lines(&self.text).iter()
+                        let section = lines.iter()
                             .take_while(|line| line.span.start <= byte)
                             .filter(|line| line.section.is_some()).last().map(|line| line.span.start);
                         if section != self.visible_section {
@@ -2635,13 +2642,20 @@ impl PoetApp {
                     ctx.request_repaint();
                 }
                 self.editor_scroll = scroll_output.state.offset.y;
-                if changed || self.document_title != previous.title {
+                if changed || self.document_title != previous_title {
                     let now = Instant::now();
                     let coalesce = !pasted && self
                         .last_typing
                         .is_some_and(|last| now.duration_since(last) < Duration::from_millis(650));
                     if !coalesce {
-                        self.push_undo(previous);
+                        // stress_text still holds the pre-edit text until after_document_edit.
+                        self.push_undo(DocumentState {
+                            text: self.stress_text.clone(),
+                            title: previous_title,
+                            rhyme_links: self.rhyme_links.clone(),
+                            stress_marks: self.stress_marks.clone(),
+                            meter_overrides: self.meter_overrides.clone(),
+                        });
                     } else {
                         self.redo.clear();
                     }
@@ -2668,7 +2682,7 @@ impl PoetApp {
                     } else {
                         None
                     };
-                    self.after_document_edit("Набор / вставка", imported);
+                    self.after_document_edit("Набор / вставка", imported,edit);
                 }
                 if copy_with_stress {
                     self.copy_stress(ctx);
@@ -2711,7 +2725,7 @@ impl PoetApp {
             }
             ui.label("Для подключения вручную выберите папку с файлом rus_rhymes.dic и нажмите «Подключить».");
             ui.add_space(12.0);
-            ui.add(egui::TextEdit::singleline(&mut self.dictionary_folder).desired_width(f32::INFINITY).hint_text("Папка с файлом rus_rhymes.dic"));
+            ui.add(egui::TextEdit::singleline(&mut self.dictionary_folder).id("dictionary_path".into()).desired_width(f32::INFINITY).hint_text("Папка с файлом rus_rhymes.dic"));
             ui.horizontal(|ui| {
                 if ui.button("Выбрать папку…").clicked() {
                     if let Some(folder) = rfd::FileDialog::new().pick_folder() {
@@ -2746,16 +2760,21 @@ impl PoetApp {
         self.show_dictionary = open;
     }
 
+    fn auxiliary_focused(&self, ctx: &egui::Context) -> bool {
+        self.find.focused(ctx)
+            || ctx.memory(|m| {
+                m.has_focus("rhyme_anchor".into()) || m.has_focus("dictionary_path".into())
+            })
+    }
+
     fn pending_window(&mut self, ctx: &egui::Context) {
         if self.pending_action.is_none() {
             return;
         }
         let mut decision = 0;
-        egui::Window::new("Сохранить изменения?")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .show(ctx, |ui| {
+        egui::Modal::new("save_changes".into()).show(ctx,|ui| {
+                ui.heading("Сохранить изменения?");
+                if self.status_is_error {ui.colored_label(Color32::LIGHT_RED,&self.status);}
                 ui.label("В тексте есть несохранённые изменения.");
                 if matches!(self.pending_action, Some(PendingAction::Restart)) {
                     ui.label("Без сохранения файл не изменится; текущие правки будут перенесены в новую копию редактора.");
@@ -2777,829 +2796,9 @@ impl PoetApp {
             if let Some(action) = self.pending_action.take() {
                 self.execute_action(action, ctx);
             }
-        } else if decision == 3 {
+        } else if decision == 3 || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.pending_action = None;
         }
-    }
-
-    fn smoke_file_saving(&mut self, ctx: &egui::Context) -> Result<(), String> {
-        fn check(ok: bool, message: &str) -> Result<(), String> {
-            if ok {
-                Ok(())
-            } else {
-                Err(message.into())
-            }
-        }
-        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-        let original = dir.path().join("исходник.txt");
-        storage::write_text(&original, "Первая строка\n")?;
-        self.execute_action(PendingAction::Open(original.clone()), ctx);
-        check(!self.is_dirty(), "opening a file marked it dirty")?;
-        check(
-            self.file_path.as_ref() == Some(&original),
-            "opening lost the file path",
-        )?;
-        self.text.push_str("Правка\n");
-        self.after_document_change("Проверка сохранения");
-        check(self.is_dirty(), "edit was not marked dirty")?;
-        check(self.save(false), "saving the opened file failed")?;
-        check(
-            storage::read_text(&original)? == self.text,
-            "save did not overwrite the opened file",
-        )?;
-        self.document_title = Some("Название песни".into());
-        check(self.save(false), "saving title metadata failed")?;
-
-        let clean = self.snapshot();
-        let session: storage::Session = serde_json::from_slice(
-            &serde_json::to_vec(&self.recovery_session()).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?;
-        check(
-            session.file_path.as_ref() == Some(&original),
-            "fallback recovery lost file path",
-        )?;
-        self.restore_recovered_document(clean.clone(), session.file_path);
-        check(!self.is_dirty(), "unchanged recovered file marked dirty")?;
-        let mut draft = clean.clone();
-        draft.text.push_str("Восстановленная правка\n");
-        self.restore_recovered_document(draft, Some(original.clone()));
-        check(self.is_dirty(), "real unsaved recovery edit was hidden")?;
-        check(self.save(false), "saving recovered file failed")?;
-        check(
-            self.file_path.as_ref() == Some(&original),
-            "recovered save changed the target",
-        )?;
-        check(
-            storage::read_text(&original)? == self.text,
-            "recovered save did not update original",
-        )?;
-
-        let original_text = self.text.clone();
-        let copy = dir.path().join("копия.txt");
-        check(self.save_to(copy.clone()), "save as failed")?;
-        self.text.push_str("Правка копии\n");
-        self.after_document_change("Проверка копии");
-        check(self.save(false), "subsequent save of copy failed")?;
-        check(
-            self.file_path.as_ref() == Some(&copy),
-            "save as target was not remembered",
-        )?;
-        check(storage::read_text(&copy)? == self.text, "copy not updated")?;
-        check(
-            storage::read_text(&original)? == original_text,
-            "copy save overwrote original",
-        )?;
-        let blocked = dir.path().join("blocked");
-        std::fs::write(&blocked, b"not a directory").map_err(|e| e.to_string())?;
-        self.text.push_str("Несохранённая правка\n");
-        check(
-            !self.save_to(blocked.join("poem.txt")),
-            "invalid save unexpectedly succeeded",
-        )?;
-        check(
-            self.file_path.as_ref() == Some(&copy) && self.is_dirty(),
-            "failed save changed target or cleared dirty state",
-        )?;
-
-        self.restore_recovered_document(clean.clone(), None);
-        check(!self.is_dirty(), "recovered untitled draft marked dirty")?;
-        self.text.push_str("Новая правка\n");
-        check(self.is_dirty(), "new edit to recovered draft was hidden")?;
-        let draft_path = dir.path().join("черновик.txt");
-        check(
-            self.save_to(draft_path.clone()),
-            "first save of draft failed",
-        )?;
-        self.text.push_str("Ещё правка\n");
-        check(self.save(false), "repeat save of draft failed")?;
-        check(
-            storage::read_text(&draft_path)? == self.text,
-            "repeat save did not update draft file",
-        )?;
-        self.restore_recovered_document(clean, Some(dir.path().join("missing.txt")));
-        check(self.is_dirty(), "missing file incorrectly marked saved")?;
-        Ok(())
-    }
-
-    // Developer-only end-to-end command test. It uses a separate fixture,
-    // never restores or writes the user's recovery file, and captures the GPU frame.
-    fn smoke_update(&mut self, ctx: &egui::Context) {
-        let directory = storage::app_directory().join("tmp/smoke-test");
-        let finish = |ctx: &egui::Context, result: Result<(), String>| {
-            let _ = std::fs::create_dir_all(&directory);
-            let report = match result {
-                Ok(()) => {
-                    if std::env::args().any(|arg| arg == "--smoke-files") {
-                        "PASS: opened/recovered file saving, save-as, repeated save and failed write handling".into()
-                    } else {
-                        "PASS: import, search, replace, undo, redo, preview and screenshot".into()
-                    }
-                }
-                Err(e) => format!("FAIL: {e}"),
-            };
-            let _ = std::fs::write(directory.join("result.txt"), report);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        };
-        if self.smoke_started.elapsed() > Duration::from_secs(60) {
-            finish(ctx, Err("test timed out".into()));
-            return;
-        }
-        if let Some(error) = &self.dictionary_error {
-            finish(ctx, Err(error.clone()));
-            return;
-        }
-        if self.smoke_stage == 0
-            && self.lexicon.is_some()
-            && !self.search_loading
-            && self.search_due.is_none()
-        {
-            if let Some(index) = self.candidates.iter().position(|c| c.word == "багажа") {
-                let before = self.text.clone();
-                self.chosen = Some(index);
-                self.apply_candidate();
-                let replaced = before.replace("фуража", "багажа");
-                if self.text != replaced {
-                    finish(ctx, Err("replacement changed unexpected text".into()));
-                    return;
-                }
-                self.undo();
-                if self.text != before {
-                    finish(ctx, Err("undo mismatch".into()));
-                    return;
-                }
-                self.redo();
-                if self.text != replaced {
-                    finish(ctx, Err("redo mismatch".into()));
-                    return;
-                }
-                self.undo();
-                self.saved_text = Some(self.text.clone());
-                self.select_word(self.text.find("фуража").unwrap());
-                self.smoke_stage = 1;
-            } else {
-                finish(ctx, Err("багажа missing from candidates".into()));
-            }
-        } else if self.smoke_stage == 1 && !self.search_loading && self.search_due.is_none() {
-            if std::env::args().any(|arg| arg == "--smoke-meter") {
-                let verse = "[Куплет 1]\nМой дя́дя са́мых че́стных пра́вил,\nКогда́ не в шу́тку занемо́г,\nОн уважа́ть себя́ заста́вил\nИ лу́чше вы́думать не мог.\n[Припев]\nМа́ма ма́ма ма́ма ма́ма\n";
-                self.replace_document(verse.into(), None);
-                self.meter_symbols = std::env::args().any(|arg| arg == "--smoke-meter-symbols");
-                self.editor_tab = EditorTab::Meter;
-                self.meter_line = Some(1);
-                self.navigate_to(self.text.find("Когда́").unwrap());
-                self.schedule_stress();
-                self.smoke_stage = 21;
-                return;
-            }
-            if std::env::args().any(|arg| arg == "--smoke-stress-dictionary") {
-                self.replace_document("[Куплет 1]\nИ выходит вместе с нами\n".into(), None);
-                self.editor_tab = EditorTab::Stress;
-                let start = self.text.find("выходит").unwrap();
-                let analysis = stress::analyze(&self.text, &[], self.lexicon.as_deref());
-                if analysis
-                    .tokens
-                    .iter()
-                    .find(|token| token.span.start == start)
-                    .unwrap()
-                    .choices
-                    != vec![0, 1]
-                {
-                    finish(
-                        ctx,
-                        Err("unexpected dictionary variants for выходит".into()),
-                    );
-                    return;
-                }
-                self.stress_analysis = Some(Arc::new(analysis));
-                self.stress_selected = Some(start);
-                self.stress_popup_pos = egui::pos2(530.0, 390.0);
-                self.smoke_started = Instant::now();
-                self.smoke_stage = 2;
-                return;
-            }
-            if std::env::args().any(|arg| arg == "--smoke-stress") {
-                self.replace_document("[Куплет 1]\nСтарый замок на горе,\nЁжик прячется в траве.\nФыжобряк тихонько дышит,\nОблачённый ветром слышит.\n".into(), None);
-                self.editor_tab = EditorTab::Stress;
-                self.schedule_stress();
-                self.smoke_stage = 18;
-                return;
-            }
-
-            if std::env::args().any(|arg| arg == "--smoke-rhymes-syllables") {
-                self.replace_document("[Куплет 1]\nНе министр, не учёный,\nНе артист и не пилот —\nВ серый ватник облачённый\nТракторист Семён Петров.\n".into(), None);
-                self.select_word(self.text.find("облачённый").unwrap());
-                let line = self.selection.as_ref().unwrap().line;
-                if self.syllable_count != 4 || core::parse_lines(&self.text)[line].syllables != 8 {
-                    finish(ctx, Err("word and line syllable counts mismatch".into()));
-                    return;
-                }
-                self.compact_rhymes = std::env::args().any(|arg| arg == "--smoke-rhymes-compact");
-                self.smoke_stage = 5;
-                return;
-            }
-            if std::env::args().any(|arg| arg == "--smoke-files") {
-                let result = self.smoke_file_saving(ctx);
-                finish(ctx, result);
-                self.smoke_stage = 4;
-                return;
-            }
-            if std::env::args().any(|arg| arg == "--smoke-navigation") {
-                let text = format!("[Начало]\n{}\n[Проверка перехода]\nДлинная строка {}\nВторая строка\nТретья строка\nЧетвёртая строка\n\n{}", "Строка до секции\n".repeat(80), "со словами ".repeat(25), "Строка после секции\n".repeat(80));
-                self.replace_document(text, None);
-                self.navigate_to(self.text.find("[Проверка перехода]").unwrap());
-                self.smoke_started = Instant::now();
-                self.smoke_stage = 15;
-                return;
-            }
-            if std::env::args().any(|arg| arg == "--smoke-history") {
-                if let Some(history) = &self.history {
-                    history.catalogue();
-                }
-                self.smoke_stage = 12;
-                return;
-            }
-            if std::env::args().any(|arg| arg == "--smoke-formatter") {
-                self.replace_document(FORMAT_DRAFT.into(), None);
-                self.format_document();
-                if self.text != FORMATTED_DRAFT
-                    || self.document_title.as_deref() != Some("«Тракторист Семён Петров»")
-                {
-                    finish(ctx, Err("format button mismatch".into()));
-                    return;
-                }
-                self.undo();
-                if self.text != FORMAT_DRAFT || self.document_title.is_some() {
-                    finish(ctx, Err("format button undo mismatch".into()));
-                    return;
-                }
-                self.replace_document("Старый текст".into(), None);
-                self.smoke_stage = 6;
-                return;
-            }
-            if std::env::args().any(|arg| arg == "--smoke-stanzas") {
-                self.replace_document("# Тракторист Семён Петров\n\n**Куплет 1**\nНа рассвете над полями\nПоднимается туман,\nИ выходит вместе с нами\nНа работу ветеран.\n\n[Припев]\nЗдесь другая строка\n".into(), None);
-                let target = self.text.find("полями").unwrap();
-                self.select_word(target);
-                if self.anchor != "нами" {
-                    finish(ctx, Err("wrong stanza partner".into()));
-                    return;
-                }
-                self.anchor = "ветеран".into();
-                self.anchor_line = Some(6);
-                self.remember_anchor();
-                self.select_word(self.text.find("туман").unwrap());
-                self.select_word(target);
-                if self.anchor != "ветеран" {
-                    finish(ctx, Err("manual partner lost".into()));
-                    return;
-                }
-                self.rhyme_links.clear();
-                self.select_word(target);
-                if self.anchor != "нами" {
-                    finish(ctx, Err("auto partner not restored".into()));
-                    return;
-                }
-                self.smoke_stage = 5;
-                return;
-            }
-            self.chosen = self.candidates.iter().position(|c| c.word == "багажа");
-            if std::env::args().any(|arg| arg == "--smoke-rhymes-compact") {
-                self.compact_rhymes = true;
-            }
-            if std::env::args().any(|arg| arg == "--smoke-rhymes-list") {
-                self.chosen = None;
-            }
-            if std::env::args().any(|arg| arg == "--smoke-updates") {
-                self.show_updates = true;
-                self.restart_available = true;
-                self.update_message = "Обновление установлено.".into();
-            }
-            self.set_status("Проверено: словарь, поиск, замена, отмена и повтор.", false);
-            self.smoke_started = Instant::now();
-            self.smoke_stage = 2;
-        } else if self.smoke_stage == 21 && self.meter_analysis.is_some() {
-            let analysis = self.meter_analysis.clone().unwrap();
-            if analysis.line(1).unwrap().detected != meter::Detection::Regular(meter::Meter::Iamb)
-                || analysis.line(6).unwrap().detected
-                    != meter::Detection::Regular(meter::Meter::Trochee)
-            {
-                finish(ctx, Err("meter auto classification mismatch".into()));
-                return;
-            }
-            let before = self.text.clone();
-            self.meter_scope = meter::Scope::Section;
-            self.set_meter_override(2, meter::Choice::Regular(meter::Meter::Amphibrach), Some(3));
-            self.meter_scope = meter::Scope::Line;
-            self.set_meter_override(2, meter::Choice::Regular(meter::Meter::Iamb), Some(4));
-            if analysis.model(2, &self.meter_overrides).0
-                != meter::Detection::Regular(meter::Meter::Iamb)
-            {
-                finish(ctx, Err("line override did not take priority".into()));
-                return;
-            }
-            self.undo();
-            if analysis.model(2, &self.meter_overrides).0
-                != meter::Detection::Regular(meter::Meter::Amphibrach)
-            {
-                finish(ctx, Err("meter undo did not restore section model".into()));
-                return;
-            }
-            self.redo();
-            if self.text != before || self.meter_overrides.len() != 2 {
-                finish(ctx, Err("meter redo changed text or lost overrides".into()));
-                return;
-            }
-            let session: storage::Session =
-                serde_json::from_slice(&serde_json::to_vec(&self.recovery_session()).unwrap())
-                    .unwrap();
-            if session.meter_overrides != self.meter_overrides || !session.meter_mode {
-                finish(ctx, Err("meter recovery roundtrip failed".into()));
-                return;
-            }
-            self.stress_analysis = Some(Arc::new(stress::analyze(
-                &self.text,
-                &self.stress_marks,
-                self.lexicon.as_deref(),
-            )));
-            self.meter_analysis = Some(Arc::new(meter::analyze(
-                &self.text,
-                self.stress_analysis.as_deref().unwrap(),
-            )));
-            self.meter_line = Some(2);
-            self.requested_scroll = Some(0);
-            self.set_status(
-                "Проверено: размер, секции, приоритет строки, отмена/повтор и восстановление.",
-                false,
-            );
-            self.smoke_started = Instant::now();
-            self.smoke_stage = 2;
-        } else if self.smoke_stage == 18 && self.stress_analysis.is_some() {
-            let start = self.text.find("замок").unwrap();
-            let before = self.text.clone();
-            self.set_word_stress(start, Some(1));
-            if self.text != before || self.stress_marks.len() != 1 {
-                finish(ctx, Err("manual stress changed plain text".into()));
-                return;
-            }
-            self.undo();
-            if !self.stress_marks.is_empty() {
-                finish(ctx, Err("stress undo failed".into()));
-                return;
-            }
-            self.redo();
-            if self.stress_marks.len() != 1 || self.stress_marks[0].vowel != Some(1) {
-                finish(ctx, Err("stress redo failed".into()));
-                return;
-            }
-            let session: storage::Session =
-                serde_json::from_slice(&serde_json::to_vec(&self.recovery_session()).unwrap())
-                    .unwrap();
-            if session.stress_marks != self.stress_marks || !session.stress_mode {
-                finish(ctx, Err("stress recovery roundtrip failed".into()));
-                return;
-            }
-            self.history.as_ref().unwrap().catalogue();
-            self.smoke_stage = 19;
-        } else if self.smoke_stage == 19
-            && self.stress_analysis.is_some()
-            && !self.history_entries.is_empty()
-        {
-            let before_copy = self.text.clone();
-            let before_path = self.file_path.clone();
-            let before_dirty = self.is_dirty();
-            self.copy_stress(ctx);
-            let copied = ctx.output_mut(|output| {
-                let index = output
-                    .commands
-                    .iter()
-                    .position(|command| matches!(command, egui::OutputCommand::CopyText(_)))?;
-                match output.commands.remove(index) {
-                    egui::OutputCommand::CopyText(text) => Some(text),
-                    _ => None,
-                }
-            });
-            let exported = stress::export(&self.text, self.stress_analysis.as_deref().unwrap());
-            if copied.as_deref() != Some(exported.as_str())
-                || self.text != before_copy
-                || self.file_path != before_path
-                || self.is_dirty() != before_dirty
-            {
-                finish(
-                    ctx,
-                    Err("copy command changed document or copied wrong text".into()),
-                );
-                return;
-            }
-            let editor = self.poem_editor_id.unwrap();
-            let original_state = egui::TextEdit::load_state(ctx, editor).unwrap();
-            let start = core::byte_to_char(&self.text, self.text.find("замок").unwrap());
-            let end = core::byte_to_char(
-                &self.text,
-                self.text.find("Фыжобряк").unwrap() + "Фыжобряк".len(),
-            );
-            for (a, b) in [(start, end), (end, start), (start, start)] {
-                let mut state = original_state.clone();
-                state
-                    .cursor
-                    .set_char_range(Some(egui::text::CCursorRange::two(
-                        egui::text::CCursor::new(a),
-                        egui::text::CCursor::new(b),
-                    )));
-                state.store(ctx, editor);
-                self.copy_stress(ctx);
-                let copied = ctx.output_mut(|output| {
-                    let index = output
-                        .commands
-                        .iter()
-                        .position(|command| matches!(command, egui::OutputCommand::CopyText(_)))?;
-                    match output.commands.remove(index) {
-                        egui::OutputCommand::CopyText(text) => Some(text),
-                        _ => None,
-                    }
-                });
-                let expected = if a == b {
-                    exported.clone()
-                } else {
-                    stress::export_range(
-                        &self.text,
-                        self.stress_analysis.as_deref().unwrap(),
-                        core::char_to_byte(&self.text, start)..core::char_to_byte(&self.text, end),
-                    )
-                };
-                if copied.as_deref() != Some(expected.as_str())
-                    || self.text != before_copy
-                    || self.file_path != before_path
-                    || self.is_dirty() != before_dirty
-                {
-                    finish(
-                        ctx,
-                        Err("selected/reverse/empty selection copy mismatch".into()),
-                    );
-                    return;
-                }
-            }
-            if !exported.contains("замо́к") || self.text.contains('\u{301}') {
-                finish(ctx, Err("stress export/source mismatch".into()));
-                return;
-            }
-            let mut state = original_state;
-            state
-                .cursor
-                .set_char_range(Some(egui::text::CCursorRange::two(
-                    egui::text::CCursor::new(start),
-                    egui::text::CCursor::new(start + "замок".chars().count()),
-                )));
-            state.store(ctx, editor);
-            ctx.memory_mut(|memory| memory.request_focus(editor));
-            self.smoke_stage = 22;
-        } else if matches!(self.smoke_stage, 22 | 23) {
-            let mut copied = Vec::new();
-            ctx.output_mut(|output| {
-                output.commands.retain(|command| {
-                    if let egui::OutputCommand::CopyText(text) = command {
-                        copied.push(text.clone());
-                        return false;
-                    }
-                    true
-                });
-            });
-            let expected = if self.smoke_stage == 22 {
-                "замо́к".to_owned()
-            } else {
-                stress::export(&self.text, self.stress_analysis.as_deref().unwrap())
-            };
-            if copied != [expected] {
-                finish(
-                    ctx,
-                    Err("Ctrl+C with stresses copied the wrong text".into()),
-                );
-                return;
-            }
-            if self.smoke_stage == 22 {
-                self.requested_cursor = Some(0);
-                self.smoke_stage = 23;
-                ctx.request_repaint();
-                return;
-            }
-            let Some(entry) = self.history_entries.iter().find(|entry| {
-                entry.document == self.document_id && entry.reason == "Ручное ударение"
-            }) else {
-                return;
-            };
-            self.history_selected = Some(entry.id.clone());
-            self.history.as_ref().unwrap().preview(&entry.id);
-            self.smoke_stage = 20;
-        } else if self.smoke_stage == 20 && self.history_preview.is_some() {
-            if self.history_preview.as_ref().unwrap().stress_marks != self.stress_marks {
-                finish(ctx, Err("revision lost stress marks".into()));
-                return;
-            }
-            let before = self.snapshot();
-            let path = self
-                ._history_temp
-                .as_ref()
-                .unwrap()
-                .path()
-                .join("stress-fixture.txt");
-            if !self.save_to(path.clone()) {
-                finish(ctx, Err("saving stress fixture failed".into()));
-                return;
-            }
-            self.execute_action(PendingAction::Open(path), ctx);
-            if self.stress_marks != before.stress_marks || self.is_dirty() {
-                finish(
-                    ctx,
-                    Err("reopening lost stress marks or marked file dirty".into()),
-                );
-                return;
-            }
-            self.restore_snapshot(DocumentState {
-                text: "За́мок и сосед".into(),
-                title: None,
-                rhyme_links: vec![],
-                stress_marks: vec![],
-                meter_overrides: vec![],
-            });
-            self.stress_analysis = Some(Arc::new(stress::analyze(
-                &self.text,
-                &[],
-                self.lexicon.as_deref(),
-            )));
-            self.set_word_stress(0, Some(1));
-            if self.text != "Замо́к и сосед" {
-                finish(ctx, Err("existing accent correction failed".into()));
-                return;
-            }
-            self.undo();
-            if self.text != "За́мок и сосед" || !self.stress_marks.is_empty() {
-                finish(ctx, Err("existing accent undo failed".into()));
-                return;
-            }
-            self.redo();
-            self.text.insert_str(0, "И ");
-            self.after_document_change("Проверка смещения метки");
-            if self.stress_marks.first().map(|mark| mark.start) != Some("И ".len()) {
-                finish(ctx, Err("stress mark did not shift after insertion".into()));
-                return;
-            }
-            let mark = self.stress_marks[0].clone();
-            self.text
-                .replace_range(mark.start..mark.start + mark.word.len(), "Домок");
-            self.after_document_change("Проверка сброса метки");
-            if !self.stress_marks.is_empty() {
-                finish(ctx, Err("changed word retained manual stress".into()));
-                return;
-            }
-            self.restore_recovered_document(before, self.file_path.clone());
-            self.undo.clear();
-            self.redo.clear();
-            let start = self.text.find("замок").unwrap();
-            let editor = self.poem_editor_id.unwrap();
-            let mut state = egui::TextEdit::load_state(ctx, editor).unwrap();
-            state
-                .cursor
-                .set_char_range(Some(egui::text::CCursorRange::one(
-                    egui::text::CCursor::new(core::byte_to_char(&self.text, start)),
-                )));
-            state.store(ctx, editor);
-            self.open_stress_at_cursor(ctx);
-            if self.stress_selected != Some(start) {
-                finish(ctx, Err("keyboard stress selection failed".into()));
-                return;
-            }
-            self.stress_popup_pos = egui::pos2(530.0, 440.0);
-            self.set_status(
-                "Проверено: ударения, ручной выбор, отмена, повтор, ревизии и копирование.",
-                false,
-            );
-            self.smoke_started = Instant::now();
-            self.smoke_stage = 2;
-        } else if self.smoke_stage == 15
-            && self.smoke_started.elapsed() > Duration::from_millis(700)
-        {
-            if self.editor_scroll < 1500.0 {
-                finish(
-                    ctx,
-                    Err(format!(
-                        "section navigation did not scroll: {}",
-                        self.editor_scroll
-                    )),
-                );
-                return;
-            }
-            self.navigate_to(0);
-            self.smoke_started = Instant::now();
-            self.smoke_stage = 16;
-        } else if self.smoke_stage == 16
-            && self.smoke_started.elapsed() > Duration::from_millis(700)
-        {
-            if self.editor_scroll > 1.0 {
-                finish(
-                    ctx,
-                    Err(format!("navigation to top failed: {}", self.editor_scroll)),
-                );
-                return;
-            }
-            self.navigate_to(self.text.find("[Проверка перехода]").unwrap());
-            self.smoke_started = Instant::now();
-            self.smoke_stage = 17;
-        } else if self.smoke_stage == 17
-            && self.smoke_started.elapsed() > Duration::from_millis(700)
-        {
-            if self.editor_scroll < 1500.0 {
-                finish(ctx, Err("second section navigation failed".into()));
-                return;
-            }
-            if self.visible_section != self.text.find("[Проверка перехода]") {
-                finish(
-                    ctx,
-                    Err(format!(
-                        "visible section indicator: actual {:?}, expected {:?}, scroll {}",
-                        self.visible_section,
-                        self.text.find("[Проверка перехода]"),
-                        self.editor_scroll
-                    )),
-                );
-                return;
-            }
-            self.set_status(
-                "Проверено: переход к секции, возврат наверх, номера строк и переносы.",
-                false,
-            );
-            self.smoke_started = Instant::now();
-            self.smoke_stage = 2;
-        } else if self.smoke_stage == 12 && !self.history_entries.is_empty() {
-            let Some(entry) = self
-                .history_entries
-                .iter()
-                .find(|entry| entry.reason == "Замена рифмы")
-            else {
-                finish(ctx, Err("rhyme replacement missing from history".into()));
-                return;
-            };
-            self.history_selected = Some(entry.id.clone());
-            self.history.as_ref().unwrap().preview(&entry.id);
-            self.smoke_stage = 13;
-        } else if self.smoke_stage == 13 && self.history_preview.is_some() {
-            let before = self.text.clone();
-            self.restore_version(self.history_preview.clone().unwrap());
-            if !self.text.contains("багажа") {
-                finish(ctx, Err("revision restore mismatch".into()));
-                return;
-            }
-            self.undo();
-            if self.text != before {
-                finish(ctx, Err("revision restore undo mismatch".into()));
-                return;
-            }
-            self.redo();
-            if !self.text.contains("багажа") {
-                finish(ctx, Err("revision restore redo mismatch".into()));
-                return;
-            }
-            self.history.as_ref().unwrap().catalogue();
-            self.show_history = true;
-            self.smoke_started = Instant::now();
-            self.smoke_stage = 2;
-        } else if self.smoke_stage == 7 {
-            if self.text != FORMATTED_DRAFT
-                || self.document_title.as_deref() != Some("«Тракторист Семён Петров»")
-                || self.undo.len() != 1
-            {
-                finish(ctx, Err("paste formatting/title/history mismatch".into()));
-                return;
-            }
-            self.undo();
-            if self.text != "Старый текст" || self.document_title.is_some() {
-                finish(ctx, Err("paste undo did not restore document title".into()));
-                return;
-            }
-            self.redo();
-            if self.text != FORMATTED_DRAFT
-                || self.document_title.as_deref() != Some("«Тракторист Семён Петров»")
-            {
-                finish(ctx, Err("paste redo mismatch".into()));
-                return;
-            }
-            let session = self.recovery_session();
-            let restored: storage::Session =
-                serde_json::from_str(&serde_json::to_string(&session).unwrap()).unwrap();
-            if restored.text != self.text || restored.document_title != self.document_title {
-                finish(ctx, Err("title recovery mismatch".into()));
-                return;
-            }
-            self.requested_cursor = Some(self.text.chars().count());
-            self.smoke_stage = 8;
-        } else if self.smoke_stage == 9 {
-            if !self.text.ends_with("\n[Бридж]\nТихо\n")
-                || self.document_title.as_deref() != Some("«Тракторист Семён Петров»")
-            {
-                finish(
-                    ctx,
-                    Err("fragment paste renamed the document or retained Markdown".into()),
-                );
-                return;
-            }
-            self.undo();
-            if self.text != FORMATTED_DRAFT {
-                finish(ctx, Err("fragment paste was not one undo action".into()));
-                return;
-            }
-            self.smoke_stage = 10;
-        } else if self.smoke_stage == 11 {
-            if !self.text.contains("над тихими полями")
-                || self.text.contains("[тихими]")
-                || self.document_title.as_deref() != Some("«Тракторист Семён Петров»")
-            {
-                finish(ctx, Err("inline paste was treated as a section".into()));
-                return;
-            }
-            let expected = stress::Mark {
-                start: self.text.find("тихими").unwrap(),
-                word: "тихими".into(),
-                vowel: Some(0),
-            };
-            let caret = self
-                .poem_editor_id
-                .and_then(|id| egui::TextEdit::load_state(ctx, id))
-                .and_then(|state| state.cursor.char_range())
-                .map(|range| core::char_to_byte(&self.text, range.primary.index));
-            if self.stress_marks.as_slice() != [expected.clone()]
-                || caret != self.text.find("полями")
-            {
-                finish(
-                    ctx,
-                    Err("accented paste lost stress or moved the caret".into()),
-                );
-                return;
-            }
-            self.undo();
-            if self.text != FORMATTED_DRAFT || !self.stress_marks.is_empty() {
-                finish(ctx, Err("accented paste undo mismatch".into()));
-                return;
-            }
-            self.redo();
-            if self.stress_marks.as_slice() != [expected] {
-                finish(ctx, Err("accented paste redo lost the stress".into()));
-                return;
-            }
-            self.undo();
-            if self.text != FORMATTED_DRAFT {
-                finish(ctx, Err("inline paste undo mismatch".into()));
-                return;
-            }
-            self.select_word(self.text.find("полями").unwrap());
-            self.smoke_stage = 5;
-        } else if self.smoke_stage == 5 && !self.search_loading && self.search_due.is_none() {
-            self.set_status(
-                "Проверено: Markdown, строфы, опора «нами», ручной выбор и возврат в авто.",
-                false,
-            );
-            if std::env::args().any(|arg| arg == "--smoke-formatter") {
-                self.set_status(
-                    "Проверено: вставка Markdown, название документа, отмена и повтор.",
-                    false,
-                );
-            }
-            self.smoke_started = Instant::now();
-            self.smoke_stage = 2;
-        } else if self.smoke_stage == 2
-            && (self.editor_tab != EditorTab::Stress || self.stress_analysis.is_some())
-            && self.smoke_started.elapsed() > Duration::from_millis(400)
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
-            self.smoke_stage = 3;
-        } else if self.smoke_stage == 3 {
-            let screenshot = ctx.input(|input| {
-                input.events.iter().find_map(|event| {
-                    if let egui::Event::Screenshot { image, .. } = event {
-                        Some(image.clone())
-                    } else {
-                        None
-                    }
-                })
-            });
-            if let Some(screenshot) = screenshot {
-                let _ = std::fs::create_dir_all(&directory);
-                let pixels: Vec<u8> = screenshot
-                    .pixels
-                    .iter()
-                    .flat_map(|pixel| pixel.to_array())
-                    .collect();
-                let result = image::save_buffer(
-                    directory.join("prototype.png"),
-                    &pixels,
-                    screenshot.size[0] as u32,
-                    screenshot.size[1] as u32,
-                    image::ColorType::Rgba8,
-                )
-                .map_err(|e| e.to_string());
-                finish(ctx, result);
-                self.smoke_stage = 4;
-            }
-        }
-        ctx.request_repaint_after(Duration::from_millis(50));
     }
 }
 
@@ -3612,6 +2811,7 @@ impl eframe::App for PoetApp {
         if self.restart_frame(ctx) {
             return;
         }
+        #[cfg(feature = "smoke")]
         if self.smoke_test
             && std::env::args()
                 .any(|arg| arg == "--smoke-restart" || arg == "--smoke-restart-child")
@@ -3621,6 +2821,30 @@ impl eframe::App for PoetApp {
         }
         self.receive_background();
         self.receive_history();
+        if self.allow_close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if !self.smoke_test && ctx.input(|i| i.viewport().close_requested()) {
+            if self.recovery_choice.is_some() {
+                self.allow_close = true;
+                return;
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if !self.blocked() {
+                self.request_action(PendingAction::Close, ctx);
+            }
+        }
+        if self.allow_close {
+            return;
+        }
+        if self.blocked() {
+            self.decision_frame(ctx);
+            return;
+        }
+        if self.typing_due.is_some_and(|due| Instant::now() >= due) {
+            self.flush_typing();
+        }
         if self.pending_action.is_none()
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
         {
@@ -3634,9 +2858,9 @@ impl eframe::App for PoetApp {
             self.find
                 .close(ctx, self.poem_editor_id, &self.text, self.revision);
         }
-        let find_focused = self.find.focused(ctx);
+        let auxiliary_focused = self.auxiliary_focused(ctx);
         let open_stress = self.editor_tab == EditorTab::Stress
-            && !find_focused
+            && !auxiliary_focused
             && self.pending_action.is_none()
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
         if self.editor_tab == EditorTab::Stress
@@ -3653,38 +2877,18 @@ impl eframe::App for PoetApp {
         if self.stress_due.is_some_and(|due| Instant::now() >= due) {
             self.start_stress(ctx);
         }
-        if ctx.input(|input| input.viewport().close_requested())
-            && !self.allow_close
-            && !self.smoke_test
-            && self.is_dirty()
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.pending_action = Some(PendingAction::Close);
-        }
-        let (undo, redo, save, open) = ctx.input_mut(|input| {
-            (
-                !find_focused && input.consume_key(egui::Modifiers::COMMAND, egui::Key::Z),
-                !find_focused
-                    && (input.consume_key(egui::Modifiers::COMMAND, egui::Key::Y)
-                        || input.consume_key(
-                            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
-                            egui::Key::Z,
-                        )),
-                input.consume_key(egui::Modifiers::COMMAND, egui::Key::S),
-                input.consume_key(egui::Modifiers::COMMAND, egui::Key::O),
-            )
-        });
+        let shortcuts = ctx.input_mut(|input| document_shortcuts(input, auxiliary_focused));
         if self.pending_action.is_none() {
-            if undo {
+            if shortcuts.undo {
                 self.undo();
             }
-            if redo {
+            if shortcuts.redo {
                 self.redo();
             }
-            if save {
-                self.save(false);
+            if shortcuts.save || shortcuts.save_as {
+                self.save(shortcuts.save_as);
             }
-            if open {
+            if shortcuts.open {
                 self.open(ctx);
             }
         }
@@ -3700,7 +2904,15 @@ impl eframe::App for PoetApp {
                 );
             }
         }
+        if self.blocked() {
+            self.decision_frame(ctx);
+            return;
+        }
         self.toolbar(ctx);
+        if self.blocked() || self.allow_close {
+            ctx.request_repaint();
+            return;
+        }
         egui::TopBottomPanel::bottom("status")
             .exact_height(34.0)
             .show(ctx, |ui| {
@@ -3722,7 +2934,7 @@ impl eframe::App for PoetApp {
                         } else {
                             "История сохранена"
                         };
-                        ui.label(RichText::new(history_status).size(11.0).color(
+                        ui.label(RichText::new(history_status).size(12.0).color(
                             if self.history_error.is_some() {
                                 Color32::LIGHT_RED
                             } else {
@@ -3742,7 +2954,7 @@ impl eframe::App for PoetApp {
                                     "Rhymes · {} словоформ",
                                     format_count(lexicon.entries.len())
                                 ))
-                                .size(11.0)
+                                .size(12.0)
                                 .color(MUTED),
                             );
                         }
@@ -3751,6 +2963,7 @@ impl eframe::App for PoetApp {
             });
         self.outline(ctx);
         self.rhyme_panel(ctx);
+        #[cfg(feature = "smoke")]
         if self.smoke_test && matches!(self.smoke_stage, 22 | 23) {
             ctx.input_mut(|input| input.events.push(egui::Event::Copy));
         }
@@ -3766,11 +2979,16 @@ impl eframe::App for PoetApp {
         }
         self.history_window(ctx);
         self.stress_window(ctx);
-        self.pending_window(ctx);
+        if self.blocked() {
+            ctx.request_repaint();
+            return;
+        }
+        #[cfg(feature = "smoke")]
         if self.smoke_test {
             self.smoke_update(ctx);
         }
-        if self.stress_due.is_some()
+        if self.typing_due.is_some()
+            || self.stress_due.is_some()
             || self.stress_loading
             || self.search_due.is_some()
             || self.autosave_due.is_some()
@@ -3786,13 +3004,42 @@ impl eframe::App for PoetApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.flush_typing();
         if let Some(history) = &mut self.history {
             history.shutdown();
         }
         if self.smoke_test || self.restart_committed || self.incoming_restart.is_some() {
             return;
         }
-        let _ = storage::save_recovery(&self.recovery_session());
+        if !self.allow_close && self.recovery_choice.is_none() {
+            if let Err(e) = storage::save_recovery(&self.recovery_session()) {
+                eprintln!("{e}");
+            }
+        }
+    }
+}
+
+#[derive(Default, Debug, PartialEq)]
+struct DocumentShortcuts {
+    undo: bool,
+    redo: bool,
+    save: bool,
+    save_as: bool,
+    open: bool,
+}
+
+fn document_shortcuts(input: &mut egui::InputState, find_focused: bool) -> DocumentShortcuts {
+    use egui::{Key, Modifiers};
+    // egui permits extra Shift on a plain command. Consume specific chords first.
+    let shifted = Modifiers::COMMAND | Modifiers::SHIFT;
+    DocumentShortcuts {
+        redo: !find_focused
+            && (input.consume_key(shifted, Key::Z)
+                || input.consume_key(Modifiers::COMMAND, Key::Y)),
+        undo: !find_focused && input.consume_key(Modifiers::COMMAND, Key::Z),
+        save_as: input.consume_key(shifted, Key::S),
+        save: input.consume_key(Modifiers::COMMAND, Key::S),
+        open: input.consume_key(Modifiers::COMMAND, Key::O),
     }
 }
 
@@ -3805,6 +3052,18 @@ fn focus_poem_cursor(ctx: &egui::Context, id: egui::Id, index: usize) {
         )));
     state.store(ctx, id);
     ctx.memory_mut(|m| m.request_focus(id));
+}
+
+fn text_end_after_replacement(before: &str, after: &str, old: &Range<usize>) -> usize {
+    after.len() - (before.len() - old.end)
+}
+
+fn replacement_spelling<'a>(original: &str, candidate: &'a core::Candidate) -> &'a str {
+    if core::explicit_stress(original).is_some() {
+        &candidate.stressed
+    } else {
+        &candidate.word
+    }
 }
 
 fn saved_anchor_stress(
@@ -3881,6 +3140,60 @@ fn manual_stress_word(
 
 // egui does not shape combining accents consistently in all fonts. Render the
 // clean word and draw the accent over its vowel, as in the poem itself.
+fn rhyme_button(
+    ui: &mut egui::Ui,
+    candidate: &core::Candidate,
+    compact: bool,
+    selected: bool,
+) -> egui::Response {
+    let available = (ui.max_rect().width() - 16.).max(1.);
+    let size = if compact { 15. } else { 17. };
+    let galley = ui.fonts(|f| {
+        f.layout(
+            candidate.word.clone(),
+            FontId::proportional(size),
+            INK,
+            available,
+        )
+    });
+    let width = if compact {
+        (galley.size().x + 12.).max(24.)
+    } else {
+        ui.available_width()
+    };
+    let response = ui.add(
+        egui::Button::new(galley.clone())
+            .selected(selected)
+            .min_size(egui::vec2(width, if compact { 28. } else { 32. })),
+    );
+    if let Some(vowel) = core::explicit_stress(&candidate.stressed) {
+        let origin = ui
+            .layout()
+            .align_size_within_rect(
+                galley.size(),
+                response.rect.shrink2(ui.spacing().button_padding),
+            )
+            .min;
+        if let Some((row, glyph)) = galley
+            .rows
+            .iter()
+            .flat_map(|row| row.glyphs.iter().map(move |glyph| (row, glyph)))
+            .filter(|(_, glyph)| stress::is_vowel(glyph.chr))
+            .nth(vowel)
+        {
+            if !matches!(glyph.chr, 'ё' | 'Ё') {
+                let x = origin.x + glyph.pos.x + glyph.advance_width * 0.5;
+                let y = origin.y + row.rect.top() + 5.;
+                ui.painter().line_segment(
+                    [egui::pos2(x - 1., y), egui::pos2(x + 2., y - 3.)],
+                    Stroke::new(1.4_f32, ACCENT),
+                );
+            }
+        }
+    }
+    response
+}
+
 fn stress_option(
     ui: &mut egui::Ui,
     word: &str,
@@ -3979,16 +3292,13 @@ fn paint_stresses(
             {
                 token_index += 1;
             }
-            if let Some(token) = analysis
-                .tokens
-                .get(token_index)
-                .filter(|token| token.span.contains(&byte) && stress::needs_mark(&token.word))
-            {
+            if let Some(token) = analysis.tokens.get(token_index).filter(|token| {
+                token.span.contains(&byte)
+                    && token.vowels.len() > 1
+                    && !token.word.contains(['ё', 'Ё'])
+            }) {
                 let rect = glyph.logical_rect().translate(origin.to_vec2());
-                let vowel = token
-                    .vowels
-                    .iter()
-                    .position(|offset| *offset == byte - token.span.start);
+                let vowel = token.vowels.binary_search(&(byte - token.span.start)).ok();
                 let x = origin.x + glyph.pos.x + glyph.advance_width * 0.5;
                 if vowel.is_some()
                     && vowel == token.selected
@@ -4273,6 +3583,9 @@ fn configure_style(ctx: &egui::Context) {
     }
     ctx.set_visuals_of(egui::Theme::Dark, visuals);
     ctx.style_mut_of(egui::Theme::Dark, |style| {
+        style
+            .text_styles
+            .insert(egui::TextStyle::Small, FontId::proportional(13.0));
         style.spacing.item_spacing = egui::vec2(8.0, 7.0);
         style.spacing.button_padding = egui::vec2(12.0, 7.0);
         style
@@ -4334,12 +3647,21 @@ fn layout_poem(
     selected: Option<&Range<usize>>,
     inline_meter: bool,
 ) -> egui::text::LayoutJob {
+    layout_parsed(text, selected, inline_meter, &core::parse_lines(text))
+}
+
+fn layout_parsed(
+    text: &str,
+    selected: Option<&Range<usize>>,
+    inline_meter: bool,
+    lines: &[core::LineInfo],
+) -> egui::text::LayoutJob {
     let mut highlights = Vec::new();
-    for line in core::parse_lines(text) {
+    for line in lines {
         if line.section.is_some() {
-            highlights.push((line.span, true));
-        } else if let Some(span) = line.last_word {
-            highlights.push((span, false));
+            highlights.push((line.span.clone(), true));
+        } else if let Some(span) = &line.last_word {
+            highlights.push((span.clone(), false));
         }
     }
     let normal = TextFormat {
@@ -4371,7 +3693,6 @@ fn layout_poem(
     }
     job.append(&text[at..], 0.0, normal);
     if inline_meter {
-        let lines = core::parse_lines(text);
         let mut i = 0;
         for part in std::mem::take(&mut job.sections) {
             let mut start = part.byte_range.start;
@@ -4431,6 +3752,88 @@ mod navigation_tests {
     use super::*;
 
     #[test]
+    fn shifted_document_shortcuts_never_trigger_the_plain_command() {
+        use egui::{Key, Modifiers};
+        for (key, shift, expected) in [
+            (
+                Key::Z,
+                true,
+                DocumentShortcuts {
+                    redo: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                Key::Z,
+                false,
+                DocumentShortcuts {
+                    undo: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                Key::Y,
+                false,
+                DocumentShortcuts {
+                    redo: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                Key::S,
+                true,
+                DocumentShortcuts {
+                    save_as: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                Key::S,
+                false,
+                DocumentShortcuts {
+                    save: true,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let mut input = egui::InputState::default();
+            input.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers {
+                    shift,
+                    ..Modifiers::COMMAND
+                },
+            });
+            assert_eq!(document_shortcuts(&mut input, false), expected);
+        }
+    }
+
+    #[test]
+    fn auxiliary_inputs_keep_undo_redo_while_buttons_do_not() {
+        let ctx = egui::Context::default();
+        let app = PoetApp::new(&ctx, None);
+        for name in ["dictionary_path", "rhyme_anchor", "some_button"] {
+            ctx.memory_mut(|m| m.request_focus(name.into()));
+            for key in [egui::Key::Z, egui::Key::Y] {
+                let mut input = egui::InputState::default();
+                input.events.push(egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                });
+                let commands = document_shortcuts(&mut input, app.auxiliary_focused(&ctx));
+                assert_eq!(commands.undo || commands.redo, name == "some_button");
+                assert_eq!(input.events.is_empty(), name == "some_button");
+            }
+        }
+    }
+
+    #[test]
     fn rhyme_search_uses_the_saved_stress_of_the_anchor_occurrence() {
         let text = "Я пил из кружки.\nМастер ведёт кружки.\nИ две старушки.";
         let marks = [stress::Mark {
@@ -4444,7 +3847,7 @@ mod navigation_tests {
                 .map(|(word, stress)| crate::lexicon::Entry {
                     word: word.into(),
                     stress,
-                    part_of_speech: String::new(),
+                    part_of_speech: "",
                 })
                 .collect(),
             "fixture".into(),

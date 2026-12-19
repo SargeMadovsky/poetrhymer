@@ -6,6 +6,9 @@ import struct
 import sys
 from pathlib import Path
 
+if len(sys.argv) < 2:
+    raise SystemExit("Usage: python tools/verify_windows_icon.py path/to/app.exe")
+
 icon = (Path(__file__).resolve().parents[1] / "assets/icon/poetrhymer.ico").read_bytes()
 count = struct.unpack_from("<H", icon, 4)[0]
 expected = set()
@@ -16,7 +19,8 @@ for i in range(count):
 for filename in sys.argv[1:]:
     data = Path(filename).read_bytes()
     pe = struct.unpack_from("<I", data, 0x3C)[0]
-    assert data[pe:pe+4] == b"PE\0\0", "Not a PE file"
+    if data[pe:pe+4] != b"PE\0\0":
+        raise ValueError(f"{filename}: not a PE file")
     sections = struct.unpack_from("<H", data, pe + 6)[0]
     optional_size = struct.unpack_from("<H", data, pe + 20)[0]
     optional = pe + 24
@@ -49,7 +53,10 @@ for filename in sys.argv[1:]:
 
     walk(0)
     actual = {payload for path, payload in leaves if path[0] == 3}
-    assert expected <= actual, f"{filename}: missing original icon images"
-    assert any(path[0] == 14 for path, _ in leaves), "Missing icon group"
-    assert any(path[0] == 16 for path, _ in leaves), "Missing version resource"
+    if not expected <= actual:
+        raise ValueError(f"{filename}: missing original icon images")
+    if not any(path[0] == 14 for path, _ in leaves):
+        raise ValueError(f"{filename}: missing icon group")
+    if not any(path[0] == 16 for path, _ in leaves):
+        raise ValueError(f"{filename}: missing version resource")
     print(f"PASS {filename}: {count} original icon sizes, icon group and version resource")

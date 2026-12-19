@@ -1,5 +1,13 @@
 name: Rust checks
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      local_dictionary:
+        description: 'Run dictionary checks on a trusted Windows runner with Rhymes installed'
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -9,9 +17,45 @@ jobs:
       - uses: actions/checkout@v4
       - name: Format
         run: cargo fmt --all -- --check
+      - name: Clippy
+        run: |
+          cargo clippy --locked --all-targets -- -D warnings
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: Tests (without proprietary dictionaries)
         run: cargo test --locked
       - name: Build
         run: cargo build --release --locked --bin poetrhymer
       - name: Verify Windows icon and version resources
         run: python tools/verify_windows_icon.py target/release/poetrhymer.exe
+      - name: Compile unsigned installer without publishing
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path -LiteralPath $iscc)) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          $version = (Select-String -LiteralPath Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item -LiteralPath target/release/poetrhymer.exe -Destination dist/Poetrhymer.exe
+          & $iscc /Q "/DAppVersion=$version" release/installer.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-Item -LiteralPath "dist/Poetrhymer-Setup-$version-x64.exe"
+
+  dictionary:
+    if: github.event_name == 'workflow_dispatch' && inputs.local_dictionary && github.ref_name == github.event.repository.default_branch && github.ref_type == 'branch'
+    runs-on: [self-hosted, Windows, X64, rhymes]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compare index with full search on the local installation
+        shell: pwsh
+        run: |
+          if (!$env:POETRHYMER_TEST_DICTIONARY) {
+            $env:POETRHYMER_TEST_DICTIONARY = Join-Path $env:LOCALAPPDATA 'Rhymes 3'
+          }
+          Get-Item -LiteralPath (Join-Path $env:POETRHYMER_TEST_DICTIONARY rus_rhymes.dic) -ErrorAction Stop
+          cargo test --release --locked -- --ignored --test-threads=1 core::tests::local_ lexicon::tests::local_

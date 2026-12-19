@@ -158,6 +158,9 @@ pub fn anchor(text: &str, line: usize, scope: Scope) -> Option<(usize, Option<St
 }
 
 pub fn retain_valid(text: &str, overrides: &mut Vec<Override>) {
+    if overrides.is_empty() {
+        return;
+    }
     let lines = core::parse_lines(text);
     overrides.retain(|item| {
         if item.choice == Choice::Auto || item.feet.is_some_and(|n| !(1..=32).contains(&n)) {
@@ -179,28 +182,21 @@ pub fn retain_valid(text: &str, overrides: &mut Vec<Override>) {
 
 /// Keep an override while editing its line, but discard ambiguous split/merge edits.
 pub fn rebase(before: &str, after: &str, overrides: &mut Vec<Override>) {
-    if before != after {
-        let mut prefix = before
-            .bytes()
-            .zip(after.bytes())
-            .take_while(|(a, b)| a == b)
-            .count();
-        while !before.is_char_boundary(prefix) || !after.is_char_boundary(prefix) {
-            prefix -= 1;
-        }
-        let mut suffix = before[prefix..]
-            .bytes()
-            .rev()
-            .zip(after[prefix..].bytes().rev())
-            .take_while(|(a, b)| a == b)
-            .count();
-        while !before.is_char_boundary(before.len() - suffix)
-            || !after.is_char_boundary(after.len() - suffix)
-        {
-            suffix -= 1;
-        }
-        let old_end = before.len() - suffix;
-        let new_end = after.len() - suffix;
+    rebase_at(before, after, overrides, None);
+}
+
+pub fn rebase_at(
+    before: &str,
+    after: &str,
+    overrides: &mut Vec<Override>,
+    exact: Option<(Range<usize>, usize)>,
+) {
+    if !overrides.is_empty() && before != after {
+        let (old, new_end) = exact.unwrap_or_else(|| {
+            let (old, new) = stress::edit_ranges(before, after);
+            (old, new.end)
+        });
+        let (prefix, old_end) = (old.start, old.end);
         overrides.retain_mut(|item| {
             let Some(guard) = &item.guard else {
                 return true;
@@ -364,26 +360,31 @@ fn fit_feet(line: &Line, meter: Meter, feet: usize) -> Fit {
     let mut missing = vec![];
     let mut cost = 0.0;
     let mut observed = 0.0;
+    // Evaluate ambiguous readings with exactly the same penalties as fixed stresses.
+    let penalty = |i: usize, stressed: bool| {
+        if stressed && !expected[i] {
+            if i == 0 {
+                0.65
+            } else {
+                1.4
+            }
+        } else if !stressed && expected[i] {
+            miss + if i == last { 1.0 } else { 0.0 }
+        } else {
+            0.0
+        }
+    };
     for word in &line.words {
         let choice = match &word.kind {
             WordKind::Fixed(value) => *value,
             WordKind::Variants(choices) => choices.iter().copied().min_by(|a, b| {
-                let penalty = |v: usize| {
+                let reading_cost = |v: usize| {
                     word.range
                         .clone()
-                        .map(|i| {
-                            let stressed = i - word.range.start == v;
-                            if stressed && !expected[i] {
-                                1.4
-                            } else if !stressed && expected[i] {
-                                miss
-                            } else {
-                                0.0
-                            }
-                        })
+                        .map(|i| penalty(i, i - word.range.start == v))
                         .sum::<f32>()
                 };
-                penalty(*a).total_cmp(&penalty(*b))
+                reading_cost(*a).total_cmp(&reading_cost(*b))
             }),
             WordKind::Flexible | WordKind::Unknown => {
                 for i in word.range.clone() {
@@ -403,15 +404,11 @@ fn fit_feet(line: &Line, meter: Meter, feet: usize) -> Fit {
             if stressed {
                 observed += 1.0;
             }
+            cost += penalty(i, stressed);
             if stressed && !expected[i] {
-                cost += if i == 0 { 0.65 } else { 1.4 };
                 extra.push(i);
             }
             if !stressed && expected[i] {
-                cost += miss;
-                if i == last {
-                    cost += 1.0;
-                }
                 missing.push(i);
             }
         }
@@ -483,7 +480,16 @@ fn syllable_spans(text: &str, span: Range<usize>, vowels: &[usize]) -> Vec<Range
     spans
 }
 
+#[cfg(any(test, feature = "smoke"))]
 pub fn analyze(text: &str, stress: &stress::Analysis) -> Analysis {
+    analyze_until(text, &core::parse_lines(text), stress, &|| false)
+}
+pub fn analyze_until(
+    text: &str,
+    lines: &[core::LineInfo],
+    stress: &stress::Analysis,
+    stop: &dyn Fn() -> bool,
+) -> Analysis {
     let mut out = Analysis::default();
     out.sections.push(Section {
         start: 0,
@@ -494,8 +500,11 @@ pub fn analyze(text: &str, stress: &stress::Analysis) -> Analysis {
     });
     let mut section = 0;
     let mut token_cursor = 0;
-    for raw in core::parse_lines(text) {
-        if let Some(name) = raw.section {
+    for raw in lines {
+        if stop() {
+            return Analysis::default();
+        }
+        if let Some(name) = raw.section.clone() {
             section = out.sections.len();
             out.sections.push(Section {
                 start: raw.span.start,
@@ -682,6 +691,7 @@ impl Analysis {
             None,
         )
     }
+    #[cfg(feature = "smoke")]
     pub fn model(&self, index: usize, overrides: &[Override]) -> (Detection, Option<usize>) {
         self.line(index)
             .map_or((Detection::Insufficient, None), |line| {
@@ -761,18 +771,25 @@ mod tests {
         assert_eq!(a.lines[0].candidates[0].feet, 4);
     }
     #[test]
+    fn ambiguous_reading_avoids_missing_the_last_beat_without_fixing_the_word() {
+        let mut line = analyze("облака").lines.remove(0);
+        line.words[0].kind = WordKind::Variants(vec![0, 2]);
+        let result = fit(&line, Meter::Trochee, Some(2));
+        assert_eq!(result.missing, [0]);
+        assert_eq!(result.actual, [Some(false), Some(false), Some(true)]);
+        assert_eq!(result.uncertain, [true; 3]);
+    }
+
+    #[test]
     fn missing_binary_beat_does_not_force_a_new_meter() {
         let a = analyze("луна́ ма́ма луна́ луна́");
-        assert!(
-            a.lines[0]
-                .candidates
-                .iter()
-                .find(|f| f.meter == Meter::Iamb)
-                .unwrap()
-                .extra
-                .len()
-                > 0
-        );
+        assert!(!a.lines[0]
+            .candidates
+            .iter()
+            .find(|f| f.meter == Meter::Iamb)
+            .unwrap()
+            .extra
+            .is_empty());
         let a = analyze("луна́ тишина́ луна́ луна́");
         assert!(!a.lines.is_empty());
         let text = "Мой дя́дя са́мых че́стных пра́вил\nКогда́ не в шу́тку занемо́г";
@@ -793,7 +810,7 @@ mod tests {
             vec![crate::lexicon::Entry {
                 word: "мама".into(),
                 stress: 0,
-                part_of_speech: String::new(),
+                part_of_speech: "",
             }],
             "test".into(),
         );

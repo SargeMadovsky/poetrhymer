@@ -23,8 +23,35 @@ pub struct Payload {
 const READY: &str = "POETRHYMER_READY_V1\n";
 const MAX_PAYLOAD: usize = 128 * 1024 * 1024;
 
+// Frames from older releases are raw JSON. A leading zero identifies a
+// zlib frame, allowing 150 long, mostly identical undo snapshots to transfer.
+const MAX_EXPANDED: u64 = 512 * 1024 * 1024;
+
+struct LimitedWriter {
+    encoder: flate2::write::ZlibEncoder<Vec<u8>>,
+    remaining: u64,
+}
+impl Write for LimitedWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() as u64 > self.remaining || self.encoder.get_ref().len() > MAX_PAYLOAD {
+            return Err(std::io::Error::other("Слишком большой объём данных для перезапуска. Текст и отмена сохранены в этом окне."));
+        }
+        let written = self.encoder.write(bytes)?;
+        self.remaining -= written as u64;
+        Ok(written)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.encoder.flush()
+    }
+}
+
 fn encode(payload: &Payload) -> Result<Vec<u8>, String> {
-    let bytes = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+    let mut output = LimitedWriter {
+        encoder: flate2::write::ZlibEncoder::new(vec![0], flate2::Compression::fast()),
+        remaining: MAX_EXPANDED,
+    };
+    serde_json::to_writer(&mut output, payload).map_err(|e| e.to_string())?;
+    let bytes = output.encoder.finish().map_err(|e| e.to_string())?;
     if bytes.len() > MAX_PAYLOAD {
         return Err("Слишком большой объём данных для перезапуска".into());
     }
@@ -40,11 +67,21 @@ fn read_payload(input: &mut impl Read) -> Result<Payload, String> {
     }
     let mut bytes = vec![0; size as usize];
     input.read_exact(&mut bytes).map_err(|e| e.to_string())?;
-    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+    if let Some(compressed) = bytes.strip_prefix(&[0]) {
+        let mut decoder = flate2::read::ZlibDecoder::new(compressed).take(MAX_EXPANDED + 1);
+        let payload =
+            serde_json::from_reader(BufReader::new(&mut decoder)).map_err(|e| e.to_string())?;
+        if decoder.limit() == 0 {
+            return Err("Слишком большая сессия".into());
+        }
+        Ok(payload)
+    } else {
+        serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+    }
 }
 
 pub struct Incoming {
-    pub payload: Payload,
+    pub payload: Option<Payload>,
     commit: Receiver<Result<(), String>>,
     notified: bool,
 }
@@ -72,7 +109,7 @@ impl Incoming {
             let _ = tx.send(result);
         });
         Ok(Some(Self {
-            payload,
+            payload: Some(payload),
             commit,
             notified: false,
         }))
@@ -168,6 +205,7 @@ pub fn prepare(
     let mut command = Command::new(executable);
     command
         .arg("--restart-from-stdin")
+        .env("POETRHYMER_SLOT", crate::storage::slot().to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -241,6 +279,45 @@ mod tests {
             session: serde_json::from_value(serde_json::json!({"text":"Несохранённый стих\n", "dictionary_folder":"", "file_path":"C:/lyrics/песня.txt"})).unwrap(),
             document_id: "same-document".into(), saved_text: Some("Исходник\n".into()),
             saved_title: None, undo: vec![], redo: vec![], cursor: Some(7),
+        }
+    }
+
+    #[test]
+    fn old_uncompressed_session_still_loads() {
+        let payload = fixture();
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        let mut framed = (bytes.len() as u64).to_le_bytes().to_vec();
+        framed.extend(bytes);
+        assert_eq!(
+            read_payload(&mut &framed[..]).unwrap().session.text,
+            payload.session.text
+        );
+    }
+
+    #[test]
+    #[ignore = "large restart memory and transfer test"]
+    fn restart_with_150_large_edits_preserves_every_snapshot() {
+        let mut payload = fixture();
+        let line = "Стих\n".repeat(100_000);
+        assert!(line.len() * 150 > MAX_PAYLOAD);
+        payload.undo = (0..150)
+            .map(|n| crate::history::Snapshot {
+                text: format!("{line}{n}"),
+                title: None,
+                rhyme_links: vec![],
+                stress_marks: vec![],
+                meter_overrides: vec![],
+            })
+            .collect();
+        let bytes = encode(&payload).unwrap();
+        eprintln!("compressed={} bytes", bytes.len());
+        let mut framed = (bytes.len() as u64).to_le_bytes().to_vec();
+        framed.extend(bytes);
+        drop(payload);
+        let restored = read_payload(&mut &framed[..]).unwrap();
+        assert_eq!(restored.undo.len(), 150);
+        for (i, state) in restored.undo.iter().enumerate() {
+            assert_eq!(state.text.strip_prefix(&line).unwrap(), i.to_string());
         }
     }
 
