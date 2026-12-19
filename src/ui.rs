@@ -121,7 +121,8 @@ pub struct PoetApp {
     anchor_line: Option<usize>,
     rhyme_links: Vec<core::RhymeLink>,
     match_syllables: bool,
-    closer_only: bool,
+    rhyme_mode: core::RhymeMode,
+    rhyme_page: usize,
     compact_rhymes: bool,
     reveal_candidate: bool,
     syllable_count: usize,
@@ -306,8 +307,9 @@ impl PoetApp {
             anchor: String::new(),
             anchor_line: None,
             rhyme_links: session.rhyme_links,
-            match_syllables: true,
-            closer_only: false,
+            match_syllables: false,
+            rhyme_mode: Default::default(),
+            rhyme_page: 0,
             compact_rhymes: session.compact_rhymes,
             reveal_candidate: false,
             syllable_count: 3,
@@ -888,6 +890,8 @@ impl PoetApp {
         self.search_loading = false;
         self.search_due = None;
         self.candidates.clear();
+        self.rhyme_page = 0;
+        self.reveal_candidate = false;
         self.chosen = None;
     }
 
@@ -919,11 +923,19 @@ impl PoetApp {
             syllables: self.match_syllables.then_some(self.syllable_count),
             part_of_speech: (!self.part_of_speech.is_empty()).then(|| self.part_of_speech.clone()),
         };
+        let original = self
+            .selection
+            .as_ref()
+            .map(|s| stress::clean(&s.word).to_lowercase());
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         self.search_loading = true;
         std::thread::spawn(move || {
-            let candidates = core::cancellable_search(&lexicon, &anchor, &filter, 150, &obsolete);
+            let mut candidates =
+                core::cancellable_search(&lexicon, &anchor, &filter, usize::MAX, &obsolete);
+            if let Some(original) = original {
+                candidates.retain(|candidate| candidate.word.to_lowercase() != original);
+            }
             if obsolete() {
                 return;
             }
@@ -957,14 +969,10 @@ impl PoetApp {
                         }
                     }
                 }
-                Background::Search(ticket, mut candidates)
+                Background::Search(ticket, candidates)
                     if ticket == self.search_ticket.load(Relaxed) =>
                 {
                     self.search_loading = false;
-                    if let Some(selection) = &self.selection {
-                        let original = stress::clean(&selection.word).to_lowercase();
-                        candidates.retain(|candidate| candidate.word.to_lowercase() != original);
-                    }
                     self.candidates = candidates;
                     self.chosen = None;
                 }
@@ -1702,16 +1710,24 @@ impl PoetApp {
                         filter_changed |= ui.selectable_value(&mut self.part_of_speech, part.clone(), part).changed();
                     }
                 });
+            egui::ComboBox::from_id_salt("rhyme_quality")
+                .width(ui.available_width() - 8.0)
+                .selected_text(self.rhyme_mode.label())
+                .show_ui(ui, |ui| {
+                    for mode in core::RhymeMode::MODES {
+                        if ui.selectable_value(&mut self.rhyme_mode,mode,mode.label()).changed(){
+                            self.chosen=None;
+                            self.rhyme_page=0;
+                        }
+                    }
+                }).response.on_hover_text("Сначала более точные рифмы, при равном качестве — более частые. «Наилучшие» расширяет выбор до 50 вариантов, включая весь последний уровень.");
             if filter_changed { self.schedule_search(); }
-            if ui.checkbox(&mut self.closer_only, "Более созвучные").on_hover_text("Совпадает также согласный перед ударной гласной; оценка звучания в прототипе упрощена.").changed() {
-                self.chosen = None;
-            }
             ui.add_space(12.0);
             ui.separator();
             ui.add_space(8.0);
             });
             if self.selection.is_none(){return;}
-            let visible_count = self.candidates.iter().filter(|candidate| !self.closer_only || candidate.score >= 120).count();
+            let visible_count = self.rhyme_mode.count(&self.candidates);
             if self.dictionary_loading {
                 ui.horizontal(|ui| { ui.spinner(); ui.label("Подготавливаем словарь Rhymes…"); });
             } else if self.dictionary_error.is_some() {
@@ -1722,9 +1738,17 @@ impl PoetApp {
             } else if self.search_loading || self.search_due.is_some() {
                 ui.horizontal(|ui| { ui.spinner(); ui.label("Ищем созвучия…"); });
             } else if visible_count == 0 {
-                ui.label(RichText::new("Нет подходящих вариантов. Попробуйте снять фильтр слогов или указать ударение в опорном слове.").color(MUTED));
+                ui.label(RichText::new("Нет подходящих вариантов. Попробуйте снять фильтры или указать ударение в опорном слове.").color(MUTED));
             } else {
-                ui.label(RichText::new(format!("Варианты · {}{}", visible_count, if self.candidates.len() == 150 { " из первых 150" } else { "" })).size(12.0).color(MUTED));
+                let exact=core::RhymeMode::Exact.count(&self.candidates);
+                ui.horizontal_wrapped(|ui|{
+                    ui.label(RichText::new(format!("Вариантов · {visible_count}    Точных · {exact}")).size(12.0).color(MUTED));
+                    if visible_count<self.candidates.len() && ui.small_button(format!("Все ({})",self.candidates.len())).clicked(){
+                        self.rhyme_mode=core::RhymeMode::All;
+                        self.rhyme_page=0;
+                        self.chosen=None;
+                    }
+                });
             }
             self.rhyme_results(ui, ctx);
         });
@@ -1741,6 +1765,41 @@ impl PoetApp {
             self.autosave_due = Some(Instant::now() + Duration::from_millis(800));
             self.reveal_candidate = true;
         }
+        const PAGE: usize = 100;
+        let total = self.rhyme_mode.count(&self.candidates);
+        let pages = total.div_ceil(PAGE).max(1);
+        if self.reveal_candidate {
+            if let Some(i) = self.chosen {
+                self.rhyme_page = i / PAGE;
+            }
+        }
+        self.rhyme_page = self.rhyme_page.min(pages - 1);
+        if pages > 1 {
+            ui.horizontal(|ui| {
+                let mut page = self.rhyme_page + 1;
+                if ui
+                    .add_enabled(page > 1, egui::Button::new("Назад"))
+                    .clicked()
+                {
+                    page -= 1;
+                }
+                ui.add(egui::DragValue::new(&mut page).range(1..=pages))
+                    .on_hover_text("Номер страницы");
+                ui.label(format!("из {pages}"));
+                if ui
+                    .add_enabled(page < pages, egui::Button::new("Далее"))
+                    .clicked()
+                {
+                    page += 1;
+                }
+                if page != self.rhyme_page + 1 {
+                    self.rhyme_page = page - 1;
+                    self.chosen = None;
+                }
+            });
+        }
+        let start = self.rhyme_page * PAGE;
+        let end = (start + PAGE).min(total);
         let preview = self
             .chosen
             .and_then(|index| self.candidates.get(index))
@@ -1788,26 +1847,27 @@ impl PoetApp {
                     }
                 });
         }
+        if self.candidates.is_empty() {
+            return;
+        }
         let compact = self.compact_rhymes;
         let reveal = std::mem::take(&mut self.reveal_candidate);
         egui::ScrollArea::vertical()
-            .id_salt(("rhyme_results", compact))
+            .id_salt(("rhyme_results", compact, self.rhyme_page, self.rhyme_mode.label(), self.search_ticket.load(Relaxed)))
             .animated(false)
             .auto_shrink([false, false])
             .min_scrolled_height(0.0)
             .max_height(ui.available_height().max(1.0))
             .show(ui, |ui| {
                 let mut render = |ui: &mut egui::Ui| {
-                    for (index, candidate) in self.candidates.iter().enumerate() {
-                        if self.closer_only && candidate.score < 120 {
-                            continue;
-                        }
+                    for index in start..end {
+                        let candidate = &self.candidates[index];
                         let selected = self.chosen == Some(index);
                         let response = rhyme_button(ui, candidate, compact, selected)
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_text(format!(
-                                "{} · {} слогов · {}",
-                                candidate.stressed, candidate.syllables, candidate.part_of_speech
+                                "{} · {} слогов · {}\n{} рифма · частотный код {} (0 — самые частые)",
+                                candidate.stressed, candidate.syllables, candidate.part_of_speech,core::Quality::of(candidate.score).label(),candidate.frequency
                             ));
                         if selected && reveal {
                             response.scroll_to_me(Some(egui::Align::Center));
@@ -3143,7 +3203,12 @@ fn rhyme_button(
         f.layout(
             candidate.word.clone(),
             FontId::proportional(size),
-            INK,
+            match core::Quality::of(candidate.score) {
+                core::Quality::Exact => ACCENT,
+                core::Quality::Rich => INK,
+                core::Quality::Medium => Color32::from_rgb(191, 193, 204),
+                core::Quality::Rough => MUTED,
+            },
             available,
         )
     });

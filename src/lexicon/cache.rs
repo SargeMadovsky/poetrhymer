@@ -1,6 +1,6 @@
 //! Local, disposable snapshot. Integers are little endian, independent of Rust's
 //! struct layout. Bump MAGIC if import, normalization or ranking keys change.
-use super::{description, Lexicon, Row, Words, MAX_ENTRIES, PARTS_OF_SPEECH};
+use super::{description, Group, Lexicon, Row, Words, MAX_ENTRIES, PARTS_OF_SPEECH};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -10,33 +10,45 @@ use std::{
     time::UNIX_EPOCH,
 };
 
-const MAGIC: &[u8; 8] = b"PRDICT02";
+const MAGIC: &[u8; 8] = b"PRDICT03";
 const MAX_BYTES: usize = 256 * 1024 * 1024;
 const HEADER: usize = MAGIC.len() + 32 + 32;
-const ROW_BYTES: usize = 4 + 2 + 1 + 4;
+const ROW_BYTES: usize = 4 + 2 + 2 + 4;
 
 // Do not open or hash the original file on a cache hit. An explicit reconnect
 // bypasses this check even if somebody preserved all file timestamps.
-pub(super) fn stamp(path: &Path, metadata: &Metadata) -> Option<[u8; 32]> {
+pub(super) fn stamp(
+    path: &Path,
+    metadata: &Metadata,
+    exceptions: &crate::phonetics::Exceptions,
+) -> Option<[u8; 32]> {
     let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
     let created = metadata
         .created()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .unwrap_or_default();
+    let mut hash = Sha256::new();
+    let mut rules: Vec<_> = exceptions.iter().collect();
+    rules.sort_unstable();
+    for (key, value) in rules {
+        hash.update(key);
+        hash.update([0]);
+        hash.update(value);
+        hash.update([0]);
+    }
     Some(
-        Sha256::new()
-            .chain_update(
-                std::path::absolute(path)
-                    .ok()?
-                    .as_os_str()
-                    .as_encoded_bytes(),
-            )
-            .chain_update(metadata.len().to_le_bytes())
-            .chain_update(modified.as_nanos().to_le_bytes())
-            .chain_update(created.as_nanos().to_le_bytes())
-            .finalize()
-            .into(),
+        hash.chain_update(
+            std::path::absolute(path)
+                .ok()?
+                .as_os_str()
+                .as_encoded_bytes(),
+        )
+        .chain_update(metadata.len().to_le_bytes())
+        .chain_update(modified.as_nanos().to_le_bytes())
+        .chain_update(created.as_nanos().to_le_bytes())
+        .finalize()
+        .into(),
     )
 }
 
@@ -70,17 +82,23 @@ pub(super) fn save(
         data.extend_from_slice(&row.end.to_le_bytes());
         data.extend_from_slice(&row.stress.to_le_bytes());
         data.push(row.part);
+        data.push(row.frequency);
         data.extend_from_slice(&(index as u32).to_le_bytes());
     }
     for (tail, list) in &lex.rhyme_index {
-        if data.len() + 8 + tail.len() + 4 * list.len() > limit {
+        if data.len() + 8 + tail.len() + 4 * list.iter().map(|g| g.indices.len() + 1).sum::<usize>()
+            > limit
+        {
             return Err(too_large());
         }
         data.extend_from_slice(&(tail.len() as u32).to_le_bytes());
         data.extend_from_slice(tail.as_bytes());
         data.extend_from_slice(&(list.len() as u32).to_le_bytes());
-        for &index in list {
-            data.extend_from_slice(&(index as u32).to_le_bytes());
+        for group in list {
+            data.extend_from_slice(&(group.indices.len() as u32).to_le_bytes());
+            for &index in &group.indices {
+                data.extend_from_slice(&(index as u32).to_le_bytes());
+            }
         }
     }
     let checksum = Sha256::new()
@@ -144,16 +162,23 @@ fn decode(mut data: &[u8], source: &Path) -> Option<Lexicon> {
         let end = u32::from_le_bytes(record[..4].try_into().ok()?);
         let stress = u16::from_le_bytes(record[4..6].try_into().ok()?);
         let part = record[6];
-        let index = u32::from_le_bytes(record[7..].try_into().ok()?) as usize;
+        let frequency = record[7];
+        let index = u32::from_le_bytes(record[8..].try_into().ok()?) as usize;
         if end <= start
             || !text.is_char_boundary(end as usize)
             || u32::from(stress) >= end - start
             || part as usize >= PARTS_OF_SPEECH.len()
+            || frequency > 15
             || index >= count
         {
             return None;
         }
-        rows.push(Row { end, stress, part });
+        rows.push(Row {
+            end,
+            stress,
+            part,
+            frequency,
+        });
         parts |= 1 << part;
         word_index.push(index);
         start = end;
@@ -167,17 +192,25 @@ fn decode(mut data: &[u8], source: &Path) -> Option<Lexicon> {
         let n = number(&mut data)?;
         let tail = std::str::from_utf8(data.split_off(..n)?).ok()?;
         let len = number(&mut data)?;
-        remaining = remaining.checked_sub(len)?;
-        if len == 0 || len > data.len() / 4 {
+        if len == 0 || len > remaining || len > data.len() / 8 {
             return None;
         }
-        let mut list = Vec::with_capacity(len);
+        let mut list = Vec::with_capacity(len.min(500_000));
         for _ in 0..len {
-            let i = number(&mut data)?;
-            if i >= count {
+            let length = number(&mut data)?;
+            remaining = remaining.checked_sub(length)?;
+            if length == 0 || length > data.len() / 4 {
                 return None;
             }
-            list.push(i);
+            let mut indices = Vec::with_capacity(length);
+            for _ in 0..length {
+                let index = number(&mut data)?;
+                if index >= count {
+                    return None;
+                }
+                indices.push(index);
+            }
+            list.push(Group { indices });
         }
         if rhyme_index.insert(tail.to_owned(), list).is_some() {
             return None;
@@ -194,6 +227,7 @@ fn decode(mut data: &[u8], source: &Path) -> Option<Lexicon> {
         },
         source: description(source, count, clauses, shared),
         cached: true,
+        pronunciation: Default::default(),
         word_index,
         rhyme_index,
     })
@@ -206,8 +240,8 @@ mod tests {
     #[test]
     fn invalid_utf8_boundaries_and_out_of_range_indices_are_rejected() {
         let mut words = Words::default();
-        words.push("к", "от", 0, 0).unwrap();
-        let lex = Lexicon::index(words, String::new());
+        words.push("к", "от", 0, 0, 3).unwrap();
+        let lex = Lexicon::index(words, String::new(), Default::default());
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("cache");
         save(&file, &[0; 32], &lex, 1, 0).unwrap();
@@ -218,7 +252,8 @@ mod tests {
         for (offset, value) in [
             (20, 1),
             (26, 255),
-            (27, 1),
+            (27, 16),
+            (28, 1),
             (body.len() - 7, 5),
             (body.len() - 1, 255),
         ] {

@@ -207,7 +207,7 @@ pub fn slot() -> u32 {
 
 // All windows can reuse the same read-only dictionary snapshot.
 pub fn dictionary_cache() -> PathBuf {
-    storage_root().join("cache/rhymes-v2.cache")
+    storage_root().join("cache/rhymes-v3.cache")
 }
 
 pub fn data_directory() -> PathBuf {

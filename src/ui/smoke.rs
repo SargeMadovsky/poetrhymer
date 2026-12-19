@@ -279,6 +279,7 @@ impl PoetApp {
                 syllables: 2,
                 part_of_speech: "",
                 score: 120,
+                frequency: 0,
             }];
             self.chosen = Some(0);
             self.apply_candidate();
@@ -484,7 +485,25 @@ impl PoetApp {
                 self.smoke_stage = 5;
                 return;
             }
+            if std::env::args().any(|arg| arg == "--smoke-rhymes-pages") {
+                self.rhyme_mode = core::RhymeMode::All;
+                if self.candidates.len() <= 200 {
+                    finish(ctx, Err("expected at least three pages".into()));
+                    return;
+                }
+                self.chosen = Some(200);
+                self.reveal_candidate = true;
+                self.smoke_stage = 24;
+                return;
+            }
             self.chosen = self.candidates.iter().position(|c| c.word == "багажа");
+            if self
+                .chosen
+                .is_some_and(|i| i >= self.rhyme_mode.count(&self.candidates))
+                && !std::env::args().any(|arg| arg == "--smoke-rhymes-list")
+            {
+                self.rhyme_mode = core::RhymeMode::All;
+            }
             self.reveal_candidate = true;
             if std::env::args().any(|arg| arg == "--smoke-rhymes-compact") {
                 self.compact_rhymes = true;
@@ -508,6 +527,29 @@ impl PoetApp {
                 self.update_message = "Обновление установлено.".into();
             }
             self.set_status("Проверено: словарь, поиск, замена, отмена и повтор.", false);
+            self.smoke_started = Instant::now();
+            self.smoke_stage = 2;
+        } else if self.smoke_stage == 24 {
+            if self.rhyme_page != 2 || self.chosen != Some(200) {
+                finish(ctx, Err("failed to reveal page three".into()));
+                return;
+            }
+            let before = self.text.clone();
+            let word = self.candidates[200].word.clone();
+            self.apply_candidate();
+            if self.text != before.replace("фуража", &word) {
+                finish(ctx, Err("wrong replacement beyond the old limit".into()));
+                return;
+            }
+            self.undo();
+            if self.text != before {
+                finish(ctx, Err("undo on page three".into()));
+                return;
+            }
+            self.select_word(self.text.find("фуража").unwrap());
+            self.smoke_stage = 25;
+        } else if self.smoke_stage == 25 && !self.search_loading && self.search_due.is_none() {
+            self.rhyme_page = 2;
             self.smoke_started = Instant::now();
             self.smoke_stage = 2;
         } else if self.smoke_stage == 21 && self.meter_analysis.is_some() {

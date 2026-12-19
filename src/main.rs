@@ -6,6 +6,7 @@ mod formatter;
 mod history;
 mod lexicon;
 mod meter;
+mod phonetics;
 mod restart;
 mod storage;
 mod stress;
@@ -15,6 +16,11 @@ mod updater;
 #[cfg(feature = "smoke")]
 mod evaluate;
 fn main() -> eframe::Result {
+    #[cfg(feature = "smoke")]
+    if std::env::args().nth(1).as_deref() == Some("--compare-rhymes") {
+        evaluate::compare_reference();
+        return Ok(());
+    }
     #[cfg(feature = "smoke")]
     if std::env::args().nth(1).as_deref() == Some("--evaluate-meter") {
         evaluate::run();

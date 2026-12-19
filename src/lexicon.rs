@@ -8,6 +8,7 @@ use std::{collections::HashMap, fs, io::Read, path::Path};
 use encoding_rs::WINDOWS_1251;
 use flate2::read::ZlibDecoder;
 mod cache;
+mod pronunciation;
 
 pub const RHYMES_FILE: &str = "rus_rhymes.dic";
 
@@ -32,11 +33,16 @@ struct Row {
     end: u32,
     stress: u16,
     part: u8,
+    frequency: u8,
 }
 
 impl Words {
     pub fn len(&self) -> usize {
         self.rows.len()
+    }
+
+    pub fn frequency(&self, index: usize) -> u8 {
+        self.rows[index].frequency
     }
 
     pub fn at(&self, i: usize) -> Entry<&str> {
@@ -66,6 +72,7 @@ impl Words {
         clause: &str,
         stress: usize,
         part: usize,
+        frequency: u8,
     ) -> Result<(), String> {
         self.text.push_str(prefix);
         self.text.push_str(clause);
@@ -76,9 +83,17 @@ impl Words {
             end,
             stress,
             part: part as u8,
+            frequency,
         });
         Ok(())
     }
+}
+
+// Each group has one pronunciation from the onset of the stressed
+// syllable onwards. Score it once, even if thousands of forms share it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Group {
+    pub indices: Vec<usize>,
 }
 
 #[derive(Debug)]
@@ -86,8 +101,9 @@ pub struct Lexicon {
     pub entries: Words,
     pub source: String,
     pub cached: bool,
+    pub pronunciation: crate::phonetics::Exceptions,
     word_index: Vec<usize>,
-    rhyme_index: HashMap<String, Vec<usize>>,
+    rhyme_index: HashMap<String, Vec<Group>>,
 }
 
 const PARTS_OF_SPEECH: [&str; 10] = [
@@ -108,6 +124,11 @@ const MAX_ENTRIES: usize = 8_000_000;
 
 impl Lexicon {
     #[cfg(test)]
+    pub fn same_indices(&self, other: &Self) -> bool {
+        self.word_index == other.word_index && self.rhyme_index == other.rhyme_index
+    }
+
+    #[cfg(test)]
     pub fn from_entries(entries: Vec<Entry>, source: String) -> Self {
         let mut words = Words::default();
         for entry in entries {
@@ -115,9 +136,9 @@ impl Lexicon {
                 .iter()
                 .position(|&p| p == entry.part_of_speech)
                 .unwrap_or(PARTS_OF_SPEECH.len());
-            words.push("", &entry.word, entry.stress, part).unwrap();
+            words.push("", &entry.word, entry.stress, part, 0).unwrap();
         }
-        Self::index(words, source)
+        Self::index(words, source, Default::default())
     }
 
     pub fn parts_of_speech(&self) -> Vec<String> {
@@ -131,21 +152,36 @@ impl Lexicon {
         parts
     }
 
-    fn index(entries: Words, source: String) -> Self {
+    fn index(entries: Words, source: String, pronunciation: crate::phonetics::Exceptions) -> Self {
         let mut word_index: Vec<usize> = (0..entries.len()).collect();
         word_index.sort_by_cached_key(|index| entries.at(*index).word.to_lowercase());
-        let mut rhyme_index: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut groups = HashMap::<_, Vec<usize>>::new();
         for (index, entry) in entries.iter().enumerate() {
-            if let Some((tail, _)) =
-                crate::core::rhyme_tail(&entry.word.to_lowercase(), entry.stress)
-            {
-                rhyme_index.entry(tail).or_default().push(index);
-            }
+            let Some(sound) = crate::phonetics::transcribe(
+                &entry.word.to_lowercase(),
+                entry.stress,
+                &pronunciation,
+            ) else {
+                continue;
+            };
+            let bucket = crate::phonetics::bucket(entry.word, entry.stress).unwrap();
+            groups.entry((bucket, sound)).or_default().push(index);
+        }
+        let mut rhyme_index = HashMap::<String, Vec<Group>>::new();
+        for ((bucket, _), indices) in groups {
+            rhyme_index
+                .entry(bucket)
+                .or_default()
+                .push(Group { indices });
+        }
+        for list in rhyme_index.values_mut() {
+            list.sort_unstable_by_key(|group| group.indices[0]);
         }
         Self {
             entries,
             source,
             cached: false,
+            pronunciation,
             word_index,
             rhyme_index,
         }
@@ -176,7 +212,7 @@ impl Lexicon {
         stresses
     }
 
-    pub fn rhyming_entries(&self, tail: &str) -> &[usize] {
+    pub fn rhyming_groups(&self, tail: &str) -> &[Group] {
         self.rhyme_index.get(tail).map_or(&[], Vec::as_slice)
     }
 
@@ -206,10 +242,12 @@ impl Lexicon {
         if metadata.len() > MAX_FILE as u64 {
             return Err("Словарь слишком большой для этого прототипа".into());
         }
-        let stamp = cache.and_then(|_| cache::stamp(&path, &metadata));
+        let pronunciation = pronunciation::read(folder).unwrap_or_default();
+        let stamp = cache.and_then(|_| cache::stamp(&path, &metadata, &pronunciation));
         if !refresh {
             if let Some((file, key)) = cache.zip(stamp) {
-                if let Some(lexicon) = cache::read(file, &key, &path) {
+                if let Some(mut lexicon) = cache::read(file, &key, &path) {
+                    lexicon.pronunciation = pronunciation;
                     return Ok(lexicon);
                 }
             }
@@ -229,12 +267,12 @@ impl Lexicon {
         }
         drop((prefix_data, clause_blocks, prefixes, bytes));
         let source = description(&path, entries.len(), clauses, shared_lists);
-        let mut lexicon = Self::index(entries, source);
+        let mut lexicon = Self::index(entries, source, pronunciation);
         if let Some((file, key)) = cache.zip(stamp) {
             // Never label a snapshot with the identity of a changing source.
             if fs::metadata(&path)
                 .ok()
-                .and_then(|m| cache::stamp(&path, &m))
+                .and_then(|m| cache::stamp(&path, &m, &lexicon.pronunciation))
                 == Some(key)
             {
                 if let Err(error) = cache::save(file, &key, &lexicon, clauses, shared_lists) {
@@ -433,6 +471,7 @@ fn read_prefixes(data: &[u8]) -> Result<Vec<String>, String> {
 struct Reference {
     prefix: usize,
     pos: usize,
+    frequency: u8,
 }
 
 struct CachedList {
@@ -508,7 +547,11 @@ fn read_clauses(blocks: &[Vec<u8>], prefixes: &[String]) -> Result<(Words, usize
                     if pos >= PARTS_OF_SPEECH.len() || mask & (1 << pos) == 0 {
                         return Err("Некорректная часть речи словоформы".into());
                     }
-                    references.push(Reference { prefix, pos });
+                    references.push(Reference {
+                        prefix,
+                        pos,
+                        frequency: (packed >> 20) as u8,
+                    });
                 }
                 cursor += count * width;
                 let slot = recency.pop().ok_or("Пустая очередь кэша")?;
@@ -523,6 +566,7 @@ fn read_clauses(blocks: &[Vec<u8>], prefixes: &[String]) -> Result<(Words, usize
                     &clause,
                     prefix_stress[reference.prefix],
                     reference.pos,
+                    reference.frequency,
                 )?;
             }
             clauses += 1;
@@ -578,6 +622,7 @@ mod tests {
         assert_eq!(clauses, 10);
         assert_eq!(entries.at(entries.len() - 1).word, "кота");
         assert_eq!(entries.at(2).word, "котик");
+        assert_eq!(entries.frequency(2), 8);
 
         let mut block = Vec::new();
         append_record(&mut block, "от", 17, 2, None, &[(1, 0), (2, 4)]);
@@ -586,6 +631,42 @@ mod tests {
         assert_eq!(shared, 1);
         assert_eq!(entries.at(2).part_of_speech, "существительное");
         assert_eq!(entries.at(3).part_of_speech, "глагол");
+    }
+
+    #[test]
+    fn quality_then_frequency_and_best_duplicate_win() {
+        use crate::core::*;
+        let mut words = Words::default();
+        for (word, freq) in [
+            ("борода", 4),
+            ("еда", 7),
+            ("езда", 1),
+            ("борода", 0),
+            ("суда", 2),
+            ("луна", 0),
+        ] {
+            words.push("", word, syllables(word) - 1, 0, freq).unwrap();
+        }
+        let lex = Lexicon::index(words, String::new(), Default::default());
+        let result = search_rhymes(&lex, "вода́", &SearchFilter::default(), usize::MAX);
+        let order: Vec<_> = result
+            .iter()
+            .map(|r| (r.word.as_str(), r.frequency))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                ("борода", 0),
+                ("езда", 1),
+                ("суда", 2),
+                ("еда", 7),
+                ("луна", 0)
+            ]
+        );
+        assert_eq!(RhymeMode::Exact.count(&result), 4);
+        assert_eq!(RhymeMode::Rich.count(&result), 5);
+        assert_eq!(RhymeMode::Best.count(&result), 5);
+        assert_eq!(RhymeMode::All.count(&result), 5);
     }
 
     #[test]
@@ -672,6 +753,7 @@ mod tests {
         let second = load();
         assert!(second.cached);
         assert_eq!(first.entries, second.entries);
+        assert_eq!(second.entries.frequency(0), 8);
         assert_eq!(first.word_index, second.word_index);
         assert_eq!(first.rhyme_index, second.rhyme_index);
         #[cfg(windows)]
@@ -745,6 +827,18 @@ mod tests {
     #[ignore = "requires the user's local Rhymes installation; no dictionary is distributed"]
     fn local_dictionary_contains_required_forms_and_stresses() {
         let lexicon = Lexicon::load_rhymes(Path::new("Rhymes 3")).unwrap();
+        if Path::new("Rhymes 3/rus_phonetic.dic").is_file()
+            && std::env::var_os("POETRHYMER_TEST_DICTIONARY").is_none()
+        {
+            assert_eq!(
+                lexicon.pronunciation.get("конечно").map(String::as_str),
+                Some("конешно")
+            );
+            assert_eq!(
+                lexicon.pronunciation.get("дорого").map(String::as_str),
+                Some("дорого")
+            );
+        }
         let mut exit_stresses = lexicon.stresses("выходит");
         exit_stresses.sort_unstable();
         assert_eq!(exit_stresses, vec![0, 1]);

@@ -152,7 +152,7 @@ pub fn suggest_anchor_in(text: &str, lines: &[LineInfo], selected: usize) -> Opt
         normalized(word)
             .chars()
             .filter(|c| *c != 'ь' && *c != 'ъ')
-            .map(sound)
+            .map(crate::phonetics::devoiced)
             .rev()
             .collect::<Vec<_>>()
     };
@@ -276,6 +276,7 @@ pub struct Candidate {
     pub syllables: usize,
     pub part_of_speech: &'static str,
     pub score: u32,
+    pub frequency: u8,
 }
 
 fn normalized(word: &str) -> String {
@@ -313,33 +314,71 @@ pub fn with_stress(word: &str, stress: usize) -> String {
     result
 }
 
-// A small, explicit approximation for the prototype, not a complete Russian
-// pronunciation engine. Softness and full contextual reductions remain future work.
-fn sound(c: char) -> char {
-    match c {
-        'б' => 'п',
-        'в' => 'ф',
-        'г' => 'к',
-        'д' => 'т',
-        'ж' => 'ш',
-        'з' => 'с',
-        _ => c,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Quality {
+    Exact,
+    Rich,
+    Medium,
+    Rough,
+}
+impl Quality {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Exact => "Точная",
+            Self::Rich => "Богатая",
+            Self::Medium => "Средняя",
+            Self::Rough => "Грубая",
+        }
+    }
+    pub fn of(score: u32) -> Self {
+        match score {
+            120.. => Self::Exact,
+            100.. => Self::Rich,
+            68.. => Self::Medium,
+            _ => Self::Rough,
+        }
     }
 }
 
-pub(crate) fn rhyme_tail(word: &str, stress: usize) -> Option<(String, Option<char>)> {
-    let mut vowels = 0;
-    let mut previous = None;
-    for (i, c) in word.char_indices() {
-        if is_vowel(c) {
-            if vowels == stress {
-                return Some((word[i..].chars().map(sound).collect(), previous.map(sound)));
-            }
-            vowels += 1;
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum RhymeMode {
+    #[default]
+    Best,
+    Exact,
+    Rich,
+    Medium,
+    All,
+}
+impl RhymeMode {
+    pub const MODES: [Self; 5] = [Self::All, Self::Best, Self::Exact, Self::Rich, Self::Medium];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Best => "Наилучшие рифмы",
+            Self::Exact => "Только точные",
+            Self::Rich => "Точные и богатые",
+            Self::Medium => "До средних включительно",
+            Self::All => "Все рифмы",
         }
-        previous = Some(c);
     }
-    None
+    pub fn count(self, results: &[Candidate]) -> usize {
+        let threshold = match self {
+            Self::Best => match results
+                .get(49)
+                .or_else(|| results.last())
+                .map(|r| Quality::of(r.score))
+            {
+                Some(Quality::Exact) => 120,
+                Some(Quality::Rich) => 100,
+                Some(Quality::Medium) => 68,
+                _ => 0,
+            },
+            Self::Exact => 120,
+            Self::Rich => 100,
+            Self::Medium => 68,
+            Self::All => 0,
+        };
+        results.partition_point(|r| r.score >= threshold)
+    }
 }
 
 #[cfg(test)]
@@ -387,86 +426,101 @@ fn search_rhymes_impl(
             .collect()
     };
     // No invented stress for an unknown word. The UI can ask for an explicit accent.
-    let tails: Vec<_> = stresses
+    let anchors: Vec<_> = stresses
         .into_iter()
-        .filter_map(|stress| rhyme_tail(&clean, stress))
+        .filter_map(|stress| {
+            Some((
+                crate::phonetics::bucket(&clean, stress)?,
+                crate::phonetics::transcribe(&clean, stress, &lexicon.pronunciation)?,
+            ))
+        })
         .collect();
-    if tails.is_empty() {
-        return Vec::new();
+    if anchors.is_empty() || stop() {
+        return vec![];
     }
     let mut candidates = Vec::new();
-    let mut seen = HashSet::new();
-    let indices = if indexed {
-        let mut indices: Vec<usize> = tails
-            .iter()
-            .flat_map(|(tail, _)| lexicon.rhyming_entries(tail).iter().copied())
-            .collect();
-        // Original import order preserves duplicate and equal-score tie behavior.
-        indices.sort_unstable();
-        indices.dedup();
-        indices
-    } else {
-        (0..lexicon.entries.len()).collect()
-    };
-    for (offset, index) in indices.into_iter().enumerate() {
-        if offset.is_multiple_of(256) && stop() {
-            return vec![];
-        }
-        let entry = lexicon.entries.at(index);
-        let count = syllables(entry.word);
-        if filter.syllables.is_some_and(|expected| expected != count) {
-            continue;
-        }
-        if filter
-            .part_of_speech
-            .as_ref()
-            .is_some_and(|p| *p != entry.part_of_speech)
-        {
-            continue;
-        }
-        let word = entry.word.to_lowercase();
-        if word == clean {
-            continue;
-        }
-        let Some((tail, preceding)) = rhyme_tail(&word, entry.stress) else {
-            continue;
-        };
-        let score = tails
-            .iter()
-            .map(|(anchor_tail, anchor_preceding)| {
-                if tail == *anchor_tail {
-                    let consonant = preceding.is_some_and(|c| "бвгджзйклмнпрстфхцчшщ".contains(c));
-                    100 + u32::from(consonant && preceding == *anchor_preceding) * 20
-                } else {
-                    0
+    for (bucket, anchor) in anchors {
+        let mut add_group = |indices: &[usize]| {
+            let entry = lexicon.entries.at(indices[0]);
+            let Some(sound) = crate::phonetics::transcribe(
+                &entry.word.to_lowercase(),
+                entry.stress,
+                &lexicon.pronunciation,
+            ) else {
+                return;
+            };
+            let score = crate::phonetics::score(&anchor, &sound);
+            if score == 0 {
+                return;
+            }
+            for &index in indices {
+                let entry = lexicon.entries.at(index);
+                if filter
+                    .part_of_speech
+                    .as_ref()
+                    .is_some_and(|p| *p != entry.part_of_speech)
+                {
+                    continue;
                 }
-            })
-            .max()
-            .unwrap_or(0);
-        if score == 0 || !seen.insert((word.clone(), entry.stress, entry.part_of_speech)) {
-            continue;
+                let syllables = syllables(entry.word);
+                if filter
+                    .syllables
+                    .is_some_and(|expected| expected != syllables)
+                {
+                    continue;
+                }
+                let word = entry.word.to_lowercase();
+                if word == clean {
+                    continue;
+                }
+                candidates.push((
+                    std::cmp::Reverse(score),
+                    lexicon.entries.frequency(index),
+                    syllables,
+                    word,
+                    index,
+                ));
+            }
+        };
+        if indexed {
+            for (offset, group) in lexicon.rhyming_groups(&bucket).iter().enumerate() {
+                if offset % 128 == 0 && stop() {
+                    return vec![];
+                }
+                add_group(&group.indices);
+            }
+        } else {
+            for (index, entry) in lexicon.entries.iter().enumerate() {
+                if crate::phonetics::bucket(entry.word, entry.stress).as_ref() == Some(&bucket) {
+                    add_group(&[index]);
+                }
+            }
         }
-        // Import index is the tie-breaker formerly provided by stable sorting.
-        candidates.push((std::cmp::Reverse(score), count, word, index));
     }
-    if indexed && candidates.len() > limit {
-        candidates.select_nth_unstable(limit);
-        candidates.truncate(limit);
+    if stop() {
+        return vec![];
     }
     candidates.sort_unstable();
+    let mut seen = HashSet::new();
     candidates
         .into_iter()
+        .filter_map(
+            |(std::cmp::Reverse(score), frequency, syllables, word, index)| {
+                let entry = lexicon.entries.at(index);
+                if !seen.insert((word, entry.stress, entry.part_of_speech)) {
+                    return None;
+                }
+                Some(Candidate {
+                    word: entry.word.to_owned(),
+                    stressed: with_stress(entry.word, entry.stress),
+                    syllables,
+                    part_of_speech: entry.part_of_speech,
+                    score,
+                    frequency,
+                })
+            },
+        )
         .take(limit)
-        .map(|(std::cmp::Reverse(score), syllables, _, index)| {
-            let entry = lexicon.entries.at(index);
-            Candidate {
-                word: entry.word.to_owned(),
-                stressed: with_stress(entry.word, entry.stress),
-                syllables,
-                part_of_speech: entry.part_of_speech,
-                score,
-            }
-        })
         .collect()
 }
 
@@ -578,10 +632,30 @@ mod tests {
         let lexicon = load();
         println!("Warm import: {:?}", started.elapsed());
         assert!(lexicon.cached);
+        assert_eq!(original.pronunciation, lexicon.pronunciation);
+        assert!(original.same_indices(&lexicon));
         assert_eq!(lexicon.entries.len(), 3_139_098);
         assert!(original.entries == lexicon.entries);
         assert_eq!(original.parts_of_speech(), lexicon.parts_of_speech());
         drop(original);
+        for (anchor, word) in [
+            ("бра́ться", "братца"),
+            ("бра́ться", "ленинградца"),
+            ("бра́ться", "петроградца"),
+            ("со́лнце", "саксонце"),
+            ("у́тро", "утра"),
+            ("вода́", "города"),
+            ("вода́", "холода"),
+            ("вода́", "провода"),
+        ] {
+            let list = search_rhymes(&lexicon, anchor, &SearchFilter::default(), usize::MAX);
+            assert!(
+                list.iter().any(|c| c.word == word && c.score == 120),
+                "{anchor}/{word}"
+            );
+            assert!(list.windows(2).all(|p| p[0].score > p[1].score
+                || p[0].score == p[1].score && p[0].frequency <= p[1].frequency));
+        }
         for anchor in [
             "спеша",
             "нами",
