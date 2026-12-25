@@ -10,7 +10,7 @@ use std::{
     time::UNIX_EPOCH,
 };
 
-const MAGIC: &[u8; 8] = b"PRDICT03";
+const MAGIC: &[u8; 8] = b"PRDICT04";
 const MAX_BYTES: usize = 256 * 1024 * 1024;
 const HEADER: usize = MAGIC.len() + 32 + 32;
 const ROW_BYTES: usize = 4 + 2 + 2 + 4;

@@ -1,6 +1,6 @@
 [package]
 name = "poetrhymer"
-version = "0.3.17"
+version = "0.3.18"
 edition = "2021"
 default-run = "poetrhymer"
 description = "Локальный редактор стихов и песен"
@@ -25,6 +25,7 @@ hex = "0.4"
 semver = "1"
 self-replace = "1.5"
 tempfile = "3"
+time = { version = "0.3", features = ["local-offset"] }
 hyphenation = "=0.8.4"
 
 [target.'cfg(windows)'.dependencies]

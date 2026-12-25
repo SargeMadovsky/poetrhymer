@@ -290,6 +290,22 @@ pub struct Line {
     pub detected: Detection,
 }
 
+impl Line {
+    /// Whole words intersecting the visible syllable columns, including clipped ends.
+    pub(crate) fn word_columns(
+        &self,
+        visible: Range<usize>,
+    ) -> impl Iterator<Item = Range<usize>> + '_ {
+        let first = self
+            .words
+            .partition_point(|word| word.range.end <= visible.start);
+        self.words[first..]
+            .iter()
+            .take_while(move |word| word.range.start < visible.end)
+            .map(|word| word.range.clone())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Fit {
     pub meter: Meter,
@@ -719,6 +735,18 @@ mod tests {
         assert_eq!(
             pieces(&analysis.lines[0]),
             ["«Ма́й", "ка,", " в ёл", "ках ", "— вин", "ти", "ком!»"]
+        );
+        assert_eq!(
+            analysis.lines[0].word_columns(0..7).collect::<Vec<_>>(),
+            [0..2, 2..4, 4..7]
+        );
+        assert_eq!(
+            analysis.lines[1].word_columns(0..6).collect::<Vec<_>>(),
+            [0..4, 4..5, 5..6]
+        );
+        assert_eq!(
+            analysis.lines[0].word_columns(3..5).collect::<Vec<_>>(),
+            [2..4, 4..7]
         );
         for line in &analysis.lines {
             assert_eq!(pieces(line).concat(), text.lines().nth(line.index).unwrap());

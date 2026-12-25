@@ -643,6 +643,7 @@ mod tests {
             ("езда", 1),
             ("борода", 0),
             ("суда", 2),
+            ("черта", 5),
             ("луна", 0),
         ] {
             words.push("", word, syllables(word) - 1, 0, freq).unwrap();
@@ -660,13 +661,15 @@ mod tests {
                 ("езда", 1),
                 ("суда", 2),
                 ("еда", 7),
+                ("черта", 5),
                 ("луна", 0)
             ]
         );
         assert_eq!(RhymeMode::Exact.count(&result), 4);
         assert_eq!(RhymeMode::Rich.count(&result), 5);
         assert_eq!(RhymeMode::Best.count(&result), 5);
-        assert_eq!(RhymeMode::All.count(&result), 5);
+        assert_eq!(RhymeMode::All.count(&result), 6);
+        assert_eq!(Quality::of(result[5].score), Quality::Rough);
     }
 
     #[test]

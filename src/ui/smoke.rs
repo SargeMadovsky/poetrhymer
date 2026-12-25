@@ -401,7 +401,7 @@ impl PoetApp {
                 return;
             }
             if std::env::args().any(|arg| arg == "--smoke-stress") {
-                self.replace_document("[Куплет 1]\nСтарый замок на горе,\nЁжик прячется в траве.\nФыжобряк тихонько дышит,\nОблачённый ветром слышит.\n".into(), None);
+                self.replace_document("[Куплет 1]\n— «Старый замок на горе,\nЁжик прячется в траве».\n…Фыжобряк тихонько дышит,\nОблачённый ветром слышит.\n".into(), None);
                 self.editor_tab = EditorTab::Stress;
                 self.schedule_stress();
                 self.smoke_stage = 18;

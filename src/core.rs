@@ -362,16 +362,16 @@ impl RhymeMode {
     }
     pub fn count(self, results: &[Candidate]) -> usize {
         let threshold = match self {
-            Self::Best => match results
-                .get(49)
-                .or_else(|| results.last())
-                .map(|r| Quality::of(r.score))
-            {
-                Some(Quality::Exact) => 120,
-                Some(Quality::Rich) => 100,
-                Some(Quality::Medium) => 68,
-                _ => 0,
-            },
+            Self::Best => {
+                // Show the strongest available tier. Only a sparse exact
+                // tier is extended with rich rhymes.
+                match results.first().map(|r| Quality::of(r.score)) {
+                    Some(Quality::Exact) if enough_exact(results) => 120,
+                    Some(Quality::Exact | Quality::Rich) => 100,
+                    Some(Quality::Medium) => 68,
+                    _ => 0,
+                }
+            }
             Self::Exact => 120,
             Self::Rich => 100,
             Self::Medium => 68,
@@ -379,6 +379,32 @@ impl RhymeMode {
         };
         results.partition_point(|r| r.score >= threshold)
     }
+}
+
+// Count distinct spellings within a common ending. Reduction can make
+// several written endings exact (-ий/-ей, -га/-го). Mixing small groups
+// should not crowd the rich tier out of Best.
+fn enough_exact(results: &[Candidate]) -> bool {
+    const MIN_EXACT: usize = 50;
+    if !results.get(MIN_EXACT - 1).is_some_and(|r| r.score >= 120) {
+        return false;
+    }
+    let mut forms = HashSet::with_capacity(MIN_EXACT);
+    let mut endings = std::collections::HashMap::new();
+    for row in results.iter().take_while(|r| r.score >= 120) {
+        let word = row.stressed.to_lowercase();
+        let ending = word
+            .rsplit_once('́')
+            .and_then(|(_, tail)| tail.chars().rev().find(|&c| is_vowel(c)));
+        if forms.insert(word) {
+            let count = endings.entry(ending).or_insert(0usize);
+            *count += 1;
+            if *count == MIN_EXACT {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -530,7 +556,39 @@ mod tests {
     use crate::lexicon::Entry;
 
     #[test]
-    fn close_rhymes_require_an_actual_consonant() {
+    fn best_uses_distinct_exact_forms_and_the_strongest_available_tier() {
+        let candidate = |i: usize, score| Candidate {
+            word: format!("форма{i}"),
+            stressed: format!("фо́рма{i}"),
+            syllables: 2,
+            part_of_speech: "существительное",
+            score,
+            frequency: 0,
+        };
+        let mut rows: Vec<_> = (0..49).map(|i| candidate(i, 120)).collect();
+        let mut duplicate = candidate(1, 120);
+        duplicate.stressed = duplicate.stressed.to_uppercase();
+        duplicate.part_of_speech = "имя собственное";
+        rows.extend([
+            duplicate,
+            candidate(51, 100),
+            candidate(52, 88),
+            candidate(53, 45),
+        ]);
+        assert_eq!(RhymeMode::Best.count(&rows), 51);
+        assert_eq!(RhymeMode::Best.count(&rows[50..]), 1);
+        assert_eq!(RhymeMode::Best.count(&rows[51..]), 1);
+        assert_eq!(RhymeMode::Best.count(&rows[52..]), 1);
+        assert_eq!(RhymeMode::Best.count(&[]), 0);
+        rows[49] = candidate(49, 120);
+        rows[49].stressed = "фо́рмо".into();
+        assert_eq!(RhymeMode::Best.count(&rows), 51);
+        rows[49] = candidate(49, 120);
+        assert_eq!(RhymeMode::Best.count(&rows), 50);
+    }
+
+    #[test]
+    fn distinguish_initial_vowels_hiatus_and_consonant_support() {
         let lex = Lexicon::from_entries(
             [("ол", 0), ("аол", 1), ("стол", 0), ("тол", 0)]
                 .into_iter()
@@ -542,9 +600,13 @@ mod tests {
                 .collect(),
             "fixture".into(),
         );
-        for (anchor, score) in [("о́л", 100), ("яао́л", 100), ("то́л", 120)] {
+        for (anchor, score) in [("о́л", 100), ("яао́л", 120), ("то́л", 120)] {
             let result = search_rhymes(&lex, anchor, &SearchFilter::default(), 10);
-            assert_eq!(result[0].score, score);
+            assert_eq!(result[0].score, score, "{anchor}");
+            if anchor == "яао́л" {
+                assert_eq!(result[0].word, "аол");
+                assert_eq!(result.iter().find(|r| r.word == "ол").unwrap().score, 100);
+            }
         }
         assert!(cancellable_search(&lex, "то́л", &SearchFilter::default(), 10, &|| true).is_empty());
     }

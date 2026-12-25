@@ -100,9 +100,9 @@ impl DocumentFind {
         let back = focused && ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Enter));
         let forward = focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
         let mut reveal = false;
-        ui.horizontal_wrapped(|ui| {
+        crate::ui::baseline::controls(ui, true, |ui| {
             let field = ui.add(
-                TextEdit::singleline(&mut self.query)
+                crate::ui::singleline_input(ui, &mut self.query)
                     .id(Self::field_id())
                     .hint_text("Найти в тексте")
                     .desired_width(150.0),
@@ -131,9 +131,14 @@ impl DocumentFind {
                 reveal = true;
             }
             if count > 0 {
-                ui.label(format!("{} из {count}", self.current + 1));
+                ui.label(
+                    egui::RichText::new(format!("{} из {count}", self.current + 1))
+                        .text_style(egui::TextStyle::Button),
+                );
             } else if !self.query.is_empty() {
-                ui.label("Ничего не найдено");
+                ui.label(
+                    egui::RichText::new("Ничего не найдено").text_style(egui::TextStyle::Button),
+                );
             }
             ui.checkbox(&mut self.highlight_all, "Подсветить все");
             if ui.button("Закрыть").on_hover_text("Esc").clicked() {

@@ -21,7 +21,7 @@ try {
     if ($LASTEXITCODE) { throw 'Diagnostic build failed' }
     $out = Join-Path $root ('tmp\smoke-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $out | Out-Null
-    $testCache = Join-Path $out 'tmp\smoke-test\cache\rhymes-v3.cache'
+    $testCache = Join-Path $out 'tmp\smoke-test\cache\rhymes-v4.cache'
     Write-Output $out
     $exe = Join-Path $out 'Poetrhymer.exe'
     Copy-Item -LiteralPath 'target\diagnostics\poetrhymer.exe' -Destination $exe
