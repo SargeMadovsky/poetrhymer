@@ -188,6 +188,9 @@ pub struct RhymeLink {
 
 impl RhymeLink {
     pub fn new(text: &str, target: usize, anchor: Option<usize>, word: String) -> Option<Self> {
+        if word.trim().is_empty() {
+            return None;
+        }
         let lines = parse_lines(text);
         let target_line = lines.get(target)?;
         target_line.last_word.as_ref()?;
@@ -219,7 +222,9 @@ impl RhymeLink {
                 line.last_word.is_some() && &text[line.span.clone()] == expected
             })
         };
-        matches(self.target, &self.target_text)
+        // Older sessions could store a cleared text field as a manual link.
+        !self.word.trim().is_empty()
+            && matches(self.target, &self.target_text)
             && match (self.anchor, &self.anchor_text) {
                 (Some(index), Some(expected)) => index != self.target && matches(index, expected),
                 (None, None) => true,
@@ -811,6 +816,17 @@ mod tests {
             for (index, anchor) in expected.into_iter().enumerate() {
                 assert_eq!(suggest_anchor(text, index), Some(anchor));
             }
+        }
+    }
+
+    #[test]
+    fn empty_anchors_cannot_mask_an_automatic_suggestion() {
+        let text = "Над полями\nВместе с нами";
+        let mut old = RhymeLink::new(text, 0, None, "днями".into()).unwrap();
+        for word in ["", "  ", "\u{a0}"] {
+            assert!(RhymeLink::new(text, 0, None, word.into()).is_none());
+            old.word = word.into();
+            assert!(!old.is_valid(text));
         }
     }
 

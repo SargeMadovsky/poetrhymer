@@ -1,6 +1,6 @@
 //! Local, disposable snapshot. Integers are little endian, independent of Rust's
 //! struct layout. Bump MAGIC if import, normalization or ranking keys change.
-use super::{description, Group, Lexicon, Row, Words, MAX_ENTRIES, PARTS_OF_SPEECH};
+use super::{Group, Lexicon, Row, Words, MAX_ENTRIES, PARTS_OF_SPEECH};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -225,7 +225,10 @@ fn decode(mut data: &[u8], source: &Path) -> Option<Lexicon> {
             rows,
             parts,
         },
-        source: description(source, count, clauses, shared),
+        source: source.display().to_string(),
+        clauses,
+        shared_lists: shared,
+        cache_warning: None,
         cached: true,
         pronunciation: Default::default(),
         word_index,
@@ -241,7 +244,7 @@ mod tests {
     fn invalid_utf8_boundaries_and_out_of_range_indices_are_rejected() {
         let mut words = Words::default();
         words.push("к", "от", 0, 0, 3).unwrap();
-        let lex = Lexicon::index(words, String::new(), Default::default());
+        let lex = Lexicon::index(words, String::new(), 0, 0, Default::default());
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("cache");
         save(&file, &[0; 32], &lex, 1, 0).unwrap();

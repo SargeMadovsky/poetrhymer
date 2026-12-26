@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use eframe::egui::{self, text::CCursor, text::CCursorRange, Color32, Key, Modifiers, TextEdit};
+use eframe::egui::{self, text::CCursor, text::CCursorRange, Key, Modifiers, TextEdit};
 
 #[derive(Default)]
 pub struct DocumentFind {
@@ -33,21 +33,27 @@ impl DocumentFind {
             CCursor::new(self.query.chars().count()),
         )));
         state.store(ctx, id);
-        ctx.memory_mut(|memory| memory.request_focus(id));
+        self.restore_focus(ctx);
+    }
+
+    pub(crate) fn restore_focus(&self, ctx: &egui::Context) {
+        if self.open {
+            ctx.memory_mut(|memory| memory.request_focus(Self::field_id()));
+        }
     }
 
     pub fn active(&self) -> Option<&Range<usize>> {
         self.matches.get(self.current).filter(|_| self.open)
     }
 
-    pub fn highlight(&self, job: &mut egui::text::LayoutJob) {
+    pub fn highlight(&self, job: &mut egui::text::LayoutJob, colors: &crate::ui::Palette) {
         let Some(active) = self.active() else { return };
         let matches = if self.highlight_all {
             self.matches.as_slice()
         } else {
             std::slice::from_ref(active)
         };
-        highlight(job, matches, active);
+        highlight(job, matches, active, colors);
     }
 
     pub fn close(
@@ -107,6 +113,8 @@ impl DocumentFind {
                     .hint_text("Найти в тексте")
                     .desired_width(150.0),
             );
+            ui.ctx()
+                .accesskit_node_builder(field.id, |node| node.set_label("Найти в тексте"));
             if field.changed() || self.revision != Some(revision) {
                 self.refresh(text);
                 self.revision = Some(revision);
@@ -140,7 +148,7 @@ impl DocumentFind {
                     egui::RichText::new("Ничего не найдено").text_style(egui::TextStyle::Button),
                 );
             }
-            ui.checkbox(&mut self.highlight_all, "Подсветить все");
+            crate::ui::panel_checkbox(ui, &mut self.highlight_all, "Подсветить все");
             if ui.button("Закрыть").on_hover_text("Esc").clicked() {
                 self.close(ui.ctx(), editor, text, revision);
             }
@@ -149,7 +157,12 @@ impl DocumentFind {
     }
 }
 
-fn highlight(job: &mut egui::text::LayoutJob, matches: &[Range<usize>], active: &Range<usize>) {
+fn highlight(
+    job: &mut egui::text::LayoutJob,
+    matches: &[Range<usize>],
+    active: &Range<usize>,
+    colors: &crate::ui::Palette,
+) {
     let mut index = 0;
     for section in std::mem::take(&mut job.sections) {
         let mut start = section.byte_range.start;
@@ -163,12 +176,12 @@ fn highlight(job: &mut egui::text::LayoutJob, matches: &[Range<usize>], active: 
             }
             let end = match matches.get(index) {
                 Some(span) if span.start <= start => {
+                    fragment.format.color = colors.match_text;
                     fragment.format.background = if span == active {
-                        Color32::from_rgb(112, 70, 160)
+                        colors.active_match
                     } else {
-                        Color32::from_rgb(66, 47, 94)
+                        colors.other_match
                     };
-                    fragment.format.color = Color32::WHITE;
                     span.end.min(section.byte_range.end)
                 }
                 Some(span) => span.start.min(section.byte_range.end),

@@ -2,17 +2,41 @@
 [CmdletBinding()]
 param(
     [string]$Dictionary = 'Rhymes 3',
+    [switch]$Light,
+    [string]$VerseFont,
+    [string]$InterfaceFont,
+    [string]$ReadingVerse,
+    [string]$ReadingInterface,
+    [switch]$DyslexicVerse,
+    [switch]$DyslexicInterface,
     [string[]]$Cases = @('files', 'dictionary-cache', 'rhymes-list@1', 'rhymes-pages', 'rhymes-compact@1.25', 'preview@1.5',
-        'formatter', 'stress', 'meter', 'navigation', 'stanzas', 'history', 'restart')
+        'formatter', 'stress', 'meter', 'navigation', 'stanzas', 'history', 'restart',
+        'rhymes-keyboard@1', 'stress-keyboard@1', 'focus', 'focus-stress@1', 'focus-meter@1.25', 'stress-clean@1',
+        'menu-pinned@1', 'rhymes-no-exact@1', 'rhymes-manual@1.25', 'meter-keyboard@1', 'find-keyboard@1',
+        'find-history@1', 'find-dictionary@1', 'fonts@1')
 )
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $previousDictionary = $env:POETRHYMER_TEST_DICTIONARY
+$previousReadingVerse = $env:POETRHYMER_TEST_READING_VERSE
+$previousReadingUI = $env:POETRHYMER_TEST_READING_UI
 $previousScale = $env:POETRHYMER_TEST_SCALE
+$previousLight = $env:POETRHYMER_TEST_LIGHT
+$previousVerse = $env:POETRHYMER_TEST_VERSE_FONT
+$previousInterface = $env:POETRHYMER_TEST_UI_FONT
+$previousODVerse = $env:POETRHYMER_TEST_OD_VERSE
+$previousODUI = $env:POETRHYMER_TEST_OD_UI
 $testCache = $null
 Push-Location -LiteralPath $root
 try {
+    $env:POETRHYMER_TEST_LIGHT = if ($Light) { '1' } else { $null }
+    $env:POETRHYMER_TEST_VERSE_FONT = if ($VerseFont) { $VerseFont } else { $null }
+    $env:POETRHYMER_TEST_UI_FONT = if ($InterfaceFont) { $InterfaceFont } else { $null }
+    $env:POETRHYMER_TEST_READING_VERSE = if ($ReadingVerse) { $ReadingVerse } else { $null }
+    $env:POETRHYMER_TEST_READING_UI = if ($ReadingInterface) { $ReadingInterface } else { $null }
+    $env:POETRHYMER_TEST_OD_VERSE = if ($DyslexicVerse) { '1' } else { $null }
+    $env:POETRHYMER_TEST_OD_UI = if ($DyslexicInterface) { '1' } else { $null }
     $env:POETRHYMER_TEST_DICTIONARY = (Resolve-Path -LiteralPath $Dictionary).Path
     if (!(Test-Path -LiteralPath (Join-Path $Dictionary 'rus_rhymes.dic') -PathType Leaf)) {
         throw 'Missing rus_rhymes.dic'
@@ -31,7 +55,11 @@ try {
         $mode = $Matches[1]
         if ($mode -notin @('files', 'dictionary-cache', 'rhymes-list', 'rhymes-pages', 'rhymes-compact', 'preview', 'formatter',
                 'stress', 'stress-dictionary', 'meter', 'navigation', 'stanzas', 'history',
-                'restart', 'rhymes-syllables', 'updates')) { throw "Unknown mode $mode" }
+                'restart', 'rhymes-syllables', 'updates', 'menu', 'rhymes-keyboard', 'stress-keyboard',
+                'meter-keyboard', 'find-keyboard', 'find-history', 'find-dictionary',
+                'focus', 'focus-stress', 'focus-meter', 'stress-clean', 'stress-help',
+                'columns-stress', 'columns-meter', 'columns-wide', 'fonts', 'font-list', 'rhymes-loading',
+                'menu-pinned', 'rhymes-no-exact', 'rhymes-manual')) { throw "Unknown mode $mode" }
         $env:POETRHYMER_TEST_SCALE = $Matches[2]
         $report = if ($mode -eq 'restart') { "$out\restart-result.txt" } else { "$out\tmp\smoke-test\result.txt" }
         $stamp = [datetime]::UtcNow
@@ -58,7 +86,14 @@ try {
         }
     }
 } finally {
+    $env:POETRHYMER_TEST_READING_VERSE = $previousReadingVerse
+    $env:POETRHYMER_TEST_READING_UI = $previousReadingUI
     $env:POETRHYMER_TEST_SCALE = $previousScale
+    $env:POETRHYMER_TEST_LIGHT = $previousLight
+    $env:POETRHYMER_TEST_VERSE_FONT = $previousVerse
+    $env:POETRHYMER_TEST_UI_FONT = $previousInterface
+    $env:POETRHYMER_TEST_OD_VERSE = $previousODVerse
+    $env:POETRHYMER_TEST_OD_UI = $previousODUI
     $env:POETRHYMER_TEST_DICTIONARY = $previousDictionary
     Pop-Location
     # Do not retain the local dictionary in the test reports directory.

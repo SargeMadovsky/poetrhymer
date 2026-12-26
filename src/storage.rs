@@ -4,6 +4,146 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Panel visibility is independent of the poem and of its undo history.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanelPreferences {
+    pub outline_hidden: [bool; 3],
+    pub rhymes_open: [bool; 3],
+    pub pin_outline: bool,
+    pub pin_rhymes: bool,
+}
+
+pub const DEFAULT_VERSE_FONT: &str = "Georgia";
+pub const DEFAULT_UI_FONT: &str = "Segoe UI";
+pub const OPEN_DYSLEXIC: &str = "OpenDyslexic";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReadingFont {
+    #[default]
+    OpenDyslexic,
+    Adys,
+    // Both retired Latin faces already used Cadman for Russian text.
+    #[serde(alias = "Lexend", alias = "DyslexicLogic")]
+    Cadman,
+    EvenTypeSans,
+    EvenTypeFocus,
+    EvenTypeSteady,
+    Andika,
+    #[serde(other)]
+    System,
+}
+
+impl ReadingFont {
+    // Alphabetical display order for both pickers and the license list.
+    pub const SPECIAL: [Self; 7] = [
+        Self::Adys,
+        Self::Andika,
+        Self::Cadman,
+        Self::EvenTypeFocus,
+        Self::EvenTypeSans,
+        Self::EvenTypeSteady,
+        Self::OpenDyslexic,
+    ];
+
+    pub fn name(self, system: &str) -> &str {
+        match self {
+            Self::OpenDyslexic => OPEN_DYSLEXIC,
+            Self::Adys => "Adys",
+            Self::Cadman => "Cadman",
+            Self::EvenTypeSans => "Even Type Sans",
+            Self::EvenTypeFocus => "Even Type Focus",
+            Self::EvenTypeSteady => "Even Type Steady",
+            Self::Andika => "Andika",
+            Self::System => system,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "SavedFonts")]
+pub struct FontPreferences {
+    pub verse: String,
+    pub interface: String,
+    pub reading_mode: bool,
+    pub reading_fonts: [ReadingFont; 2],
+}
+
+impl Default for FontPreferences {
+    fn default() -> Self {
+        Self {
+            verse: DEFAULT_VERSE_FONT.into(),
+            interface: DEFAULT_UI_FONT.into(),
+            reading_mode: false,
+            reading_fonts: [ReadingFont::OpenDyslexic; 2],
+        }
+    }
+}
+
+// Accept both previous formats: a bundled name in a system field, or
+// independent checkboxes. Only the current format is written back.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct SavedFonts {
+    verse: Option<String>,
+    interface: Option<String>,
+    dyslexic_verse: bool,
+    dyslexic_interface: bool,
+    reading_mode: bool,
+    reading_fonts: [ReadingFont; 2],
+}
+
+impl From<SavedFonts> for FontPreferences {
+    fn from(saved: SavedFonts) -> Self {
+        let mut fonts = Self {
+            verse: saved.verse.unwrap_or_else(|| DEFAULT_VERSE_FONT.into()),
+            interface: saved.interface.unwrap_or_else(|| DEFAULT_UI_FONT.into()),
+            reading_mode: saved.reading_mode,
+            reading_fonts: saved.reading_fonts,
+        };
+        fonts.migrate_bundled_font(saved.dyslexic_verse, saved.dyslexic_interface);
+        fonts
+    }
+}
+
+impl FontPreferences {
+    pub fn migrate_bundled_font(&mut self, mut verse: bool, mut interface: bool) {
+        if self.verse.eq_ignore_ascii_case(OPEN_DYSLEXIC) {
+            self.verse = DEFAULT_VERSE_FONT.into();
+            verse = true;
+        }
+        if self.interface.eq_ignore_ascii_case(OPEN_DYSLEXIC) {
+            self.interface = DEFAULT_UI_FONT.into();
+            interface = true;
+        }
+        if verse || interface {
+            self.reading_mode = true;
+            self.reading_fonts = [verse, interface].map(|on| {
+                if on {
+                    ReadingFont::OpenDyslexic
+                } else {
+                    ReadingFont::System
+                }
+            });
+        }
+    }
+
+    pub fn active(&self, role: usize) -> ReadingFont {
+        if self.reading_mode {
+            self.reading_fonts[role]
+        } else {
+            ReadingFont::System
+        }
+    }
+
+    pub fn verse_face(&self) -> &str {
+        self.active(0).name(&self.verse)
+    }
+
+    pub fn interface_face(&self) -> &str {
+        self.active(1).name(&self.interface)
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Session {
     pub text: String,
@@ -20,6 +160,12 @@ pub struct Session {
     pub file_path: Option<PathBuf>,
     #[serde(default)]
     pub compact_rhymes: bool,
+    #[serde(default)]
+    pub panels: PanelPreferences,
+    #[serde(default)]
+    pub light_theme: bool,
+    #[serde(default)]
+    pub fonts: FontPreferences,
     #[serde(default)]
     pub stress_marks: Vec<crate::stress::Mark>,
     #[serde(default)]
@@ -405,8 +551,10 @@ mod tests {
         assert!(session.document_title.is_none());
         assert!(session.file_path.is_none());
         assert!(!session.compact_rhymes);
+        assert_eq!(session.panels, PanelPreferences::default());
         assert!(!session.stress_mode);
         assert!(!session.meter_mode);
+        assert!(!session.light_theme);
         assert!(session.meter_overrides.is_empty());
         assert!(session.stress_marks.is_empty());
     }
@@ -425,6 +573,14 @@ mod tests {
             recent_files: vec![path.clone()],
             file_path: Some(path.clone()),
             compact_rhymes: true,
+            light_theme: true,
+            fonts: FontPreferences::default(),
+            panels: PanelPreferences {
+                outline_hidden: [false, false, true],
+                rhymes_open: [true, false, false],
+                pin_rhymes: true,
+                ..Default::default()
+            },
             stress_marks: vec![crate::stress::Mark {
                 start: 0,
                 word: "Первая".into(),
@@ -442,8 +598,10 @@ mod tests {
         };
         let restored: Session =
             serde_json::from_slice(&serde_json::to_vec(&session).unwrap()).unwrap();
+        assert!(restored.light_theme);
         assert_eq!(restored.file_path, Some(path.clone()));
         assert!(restored.compact_rhymes);
+        assert_eq!(restored.panels, session.panels);
         assert!(restored.stress_mode);
         assert!(restored.meter_mode);
         assert_eq!(restored.meter_overrides, session.meter_overrides);

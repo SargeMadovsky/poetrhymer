@@ -108,6 +108,7 @@ impl PoetApp {
     }
 
     pub(super) fn decision_frame(&mut self, ctx: &egui::Context) {
+        let colors = colors_for(ctx);
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.add(egui::Label::new(&self.text).truncate());
         });
@@ -203,7 +204,7 @@ impl PoetApp {
                     revision_date(summary.time)
                 ));
                 if self.status_is_error {
-                    ui.colored_label(Color32::LIGHT_RED, &self.status);
+                    ui.colored_label(colors.error, &self.status);
                 }
                 ui.horizontal(|ui| {
                     if ui.button("Открыть автосохранение").clicked() {

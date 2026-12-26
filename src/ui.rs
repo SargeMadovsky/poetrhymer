@@ -1,10 +1,26 @@
 pub(crate) mod baseline;
+mod chrome;
+mod dictionary;
 mod edits;
+mod focus;
+mod fonts;
 mod hanging;
+mod hints;
 mod meter_grid;
+mod revisions;
+#[cfg(test)]
+mod rhyme_tests;
+mod rhymes;
 mod safety;
 #[cfg(feature = "smoke")]
 mod smoke;
+mod stress_keys;
+mod theme;
+mod verse_style;
+mod windows;
+
+pub(crate) use theme::Palette;
+use theme::{colors_for, palette};
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::{
@@ -15,6 +31,7 @@ use std::{
 };
 
 use eframe::egui::{self, Color32, FontId, RichText, Stroke, TextFormat};
+use revisions::{revision_date, save_date};
 
 use crate::{
     core, formatter, history, history::Snapshot as DocumentState, lexicon::Lexicon, meter, restart,
@@ -27,21 +44,44 @@ const FORMAT_DRAFT: &str = "# «Тракторист Семён Петров»\n
 #[cfg(feature = "smoke")]
 const FORMATTED_DRAFT: &str =
     "[Куплет 1]\nНа рассвете над полями\nИ выходит вместе с нами\n\n[Припев]\nПой!\n";
-const ACCENT: Color32 = Color32::from_rgb(236, 188, 129);
-const MUTED: Color32 = Color32::from_rgb(165, 178, 177);
-const INK: Color32 = Color32::from_rgb(235, 235, 227);
-const CANVAS: Color32 = Color32::from_rgb(23, 29, 32);
-const PANEL: Color32 = Color32::from_rgb(30, 38, 41);
-const SURFACE: Color32 = Color32::from_rgb(40, 49, 51);
-const RULE: Color32 = Color32::from_rgb(61, 72, 73);
 // Distance from the scroll area's left edge to the first letter, including input padding.
 const LINE_NUMBER_GUTTER: f32 = 30.0;
-const RECENT_ARROW_WIDTH: f32 = 8.0;
+const MENU_ARROW_WIDTH: f32 = 8.0;
+const MORE_MENU: &str = "document_actions";
+
+fn menu_arrow(ui: &egui::Ui, center: egui::Pos2) {
+    let colors = palette(ui);
+    ui.painter().add(egui::Shape::line(
+        vec![
+            center + egui::vec2(-MENU_ARROW_WIDTH * 0.5, -2.0),
+            center + egui::vec2(0.0, 2.0),
+            center + egui::vec2(MENU_ARROW_WIDTH * 0.5, -2.0),
+        ],
+        Stroke::new(1.5_f32, colors.ink),
+    ));
+}
 
 pub(crate) fn singleline_input<'a>(ui: &egui::Ui, text: &'a mut String) -> egui::TextEdit<'a> {
     egui::TextEdit::singleline(text)
         .font(egui::TextStyle::Button)
         .margin(ui.spacing().button_padding)
+}
+
+// Keep the stronger outline local to the check box, including in borderless menus.
+pub(crate) fn panel_checkbox(
+    ui: &mut egui::Ui,
+    value: &mut bool,
+    label: impl Into<egui::WidgetText>,
+) -> egui::Response {
+    let colors = palette(ui);
+    ui.scope(|ui| {
+        let widgets = &mut ui.visuals_mut().widgets;
+        widgets.inactive.bg_stroke = Stroke::new(1.0_f32, colors.muted);
+        widgets.hovered.bg_stroke = Stroke::new(1.5_f32, colors.accent);
+        widgets.active.bg_stroke = widgets.hovered.bg_stroke;
+        ui.checkbox(value, label)
+    })
+    .inner
 }
 
 fn multiline_input<'a>(ui: &egui::Ui, text: &'a mut dyn egui::TextBuffer) -> egui::TextEdit<'a> {
@@ -59,6 +99,7 @@ struct Selection {
     span: Range<usize>,
     word: String,
     line: usize,
+    suggested_anchor: Option<usize>,
     revision: u64,
 }
 
@@ -85,9 +126,10 @@ enum RestartState {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EditorTab {
-    Format,
-    Stress,
-    Meter,
+    // Stable indices into the per-tab preferences in storage::Session.
+    Format = 0,
+    Stress = 1,
+    Meter = 2,
 }
 
 pub struct PoetApp {
@@ -103,7 +145,15 @@ pub struct PoetApp {
     history_entries: Vec<history::Summary>,
     history_selected: Option<String>,
     history_preview: Option<DocumentState>,
+    history_reveal: bool,
+    revision_layout: revisions::RevisionLayout,
     editor_tab: EditorTab,
+    focus_mode: focus::FocusMode,
+    light_theme: bool,
+    fonts: fonts::Settings,
+    panels: storage::PanelPreferences,
+    folded_pins: chrome::FoldedPins,
+    auto_rhymes: Option<EditorTab>,
     meter_scope: meter::Scope,
     meter_symbols: bool,
     meter_line: Option<usize>,
@@ -120,6 +170,7 @@ pub struct PoetApp {
     stress_popup_pos: egui::Pos2,
     poem_editor_id: Option<egui::Id>,
     stress_focus: bool,
+    stress_origin: Option<stress_keys::GridOrigin>,
     text: String,
     saved_text: Option<String>,
     saved_title: Option<String>,
@@ -141,15 +192,20 @@ pub struct PoetApp {
     rhyme_page: usize,
     compact_rhymes: bool,
     reveal_candidate: bool,
+    focus_rhyme: bool,
+    focused_candidate: Option<(egui::Id, usize)>,
+    focused_rhyme_action: Option<egui::Id>,
     syllable_count: usize,
     part_of_speech: String,
     candidates: Vec<core::Candidate>,
     chosen: Option<usize>,
     lexicon: Option<Arc<Lexicon>>,
     parts_of_speech: Vec<String>,
+    // Only the successfully connected folder belongs in a session or restart payload.
     dictionary_folder: String,
+    dictionary_draft: String,
     dictionary_error: Option<String>,
-    dictionary_loading: bool,
+    dictionary_loading: Option<String>,
     dictionary_ticket: u64,
     show_dictionary: bool,
     search_ticket: Arc<AtomicU64>,
@@ -193,7 +249,7 @@ pub struct PoetApp {
 
 impl PoetApp {
     pub fn new(ctx: &egui::Context, mut incoming: Option<restart::Incoming>) -> Self {
-        configure_style(ctx);
+        theme::configure(ctx);
         let smoke_test = crate::smoke_test();
         let handoff = incoming
             .as_mut()
@@ -216,11 +272,48 @@ impl PoetApp {
             recent_files: Vec::new(),
             file_path: None,
             compact_rhymes: false,
+            light_theme: false,
+            fonts: Default::default(),
+            panels: Default::default(),
             stress_marks: Vec::new(),
             stress_mode: false,
             meter_mode: false,
             meter_overrides: Vec::new(),
         });
+        #[cfg(feature = "smoke")]
+        if smoke_test && handoff.is_none() {
+            session.light_theme = std::env::var_os("POETRHYMER_TEST_LIGHT").is_some();
+            if let Ok(name) = std::env::var("POETRHYMER_TEST_VERSE_FONT") {
+                session.fonts.verse = name;
+            }
+            if let Ok(name) = std::env::var("POETRHYMER_TEST_UI_FONT") {
+                session.fonts.interface = name;
+            }
+            session.fonts.migrate_bundled_font(
+                std::env::var_os("POETRHYMER_TEST_OD_VERSE").is_some(),
+                std::env::var_os("POETRHYMER_TEST_OD_UI").is_some(),
+            );
+            for (i, key) in [
+                "POETRHYMER_TEST_READING_VERSE",
+                "POETRHYMER_TEST_READING_UI",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if let Ok(name) = std::env::var(key) {
+                    if !session.fonts.reading_mode {
+                        session.fonts.reading_fonts = [storage::ReadingFont::System; 2];
+                    }
+                    session.fonts.reading_mode = true;
+                    session.fonts.reading_fonts[i] = storage::ReadingFont::SPECIAL
+                        .into_iter()
+                        .find(|f| f.name("") == name)
+                        .expect("unknown reading font");
+                }
+            }
+        }
+        theme::apply(ctx, session.light_theme);
+        let fonts = fonts::Settings::new(ctx, session.fonts);
         let history_temp =
             smoke_test.then(|| tempfile::tempdir().expect("smoke-test history directory"));
         let history_path = history_temp
@@ -265,10 +358,7 @@ impl PoetApp {
                 }
                 Err(error) => (None, history::new_document(), fallback_path, Some(error)),
             };
-        let saved_folder = std::path::Path::new(session.dictionary_folder.trim());
-        if let Some(folder) = storage::find_dictionary_folder(saved_folder) {
-            session.dictionary_folder = folder.to_string_lossy().into_owned();
-        } else if saved_folder.as_os_str().is_empty() {
+        if session.dictionary_folder.trim().is_empty() {
             session.dictionary_folder = default_folder.to_string_lossy().into_owned();
         }
         let (tx, rx) = mpsc::channel();
@@ -285,6 +375,9 @@ impl PoetApp {
             history_entries: Vec::new(),
             history_selected: None,
             history_preview: None,
+            history_reveal: true,
+            revision_layout: Default::default(),
+            focus_mode: Default::default(),
             saved_text: Some(session.text.clone()),
             saved_title: session.document_title.clone(),
             document_title: session.document_title,
@@ -311,6 +404,7 @@ impl PoetApp {
             stress_popup_pos: egui::pos2(350.0, 200.0),
             poem_editor_id: None,
             stress_focus: false,
+            stress_origin: None,
             text: session.text,
             file_path: None,
             saved_at: None,
@@ -328,7 +422,15 @@ impl PoetApp {
             rhyme_mode: Default::default(),
             rhyme_page: 0,
             compact_rhymes: session.compact_rhymes,
+            light_theme: session.light_theme,
+            fonts,
+            panels: session.panels,
+            folded_pins: Default::default(),
+            auto_rhymes: None,
             reveal_candidate: false,
+            focus_rhyme: false,
+            focused_candidate: None,
+            focused_rhyme_action: None,
             syllable_count: 3,
             part_of_speech: String::new(),
             candidates: Vec::new(),
@@ -336,8 +438,9 @@ impl PoetApp {
             lexicon: None,
             parts_of_speech: Vec::new(),
             dictionary_folder: session.dictionary_folder,
+            dictionary_draft: String::new(),
             dictionary_error: None,
-            dictionary_loading: false,
+            dictionary_loading: None,
             dictionary_ticket: 0,
             show_dictionary: false,
             search_ticket: Default::default(),
@@ -348,7 +451,7 @@ impl PoetApp {
             status: if recovered {
                 "Восстановлен последний текст.".into()
             } else {
-                "Нажмите на последнее слово строки, чтобы подобрать замену.".into()
+                String::new()
             },
             status_is_error: false,
             autosave_due: None,
@@ -412,7 +515,7 @@ impl PoetApp {
                 app.select_word(at);
             }
         }
-        app.load_dictionary(ctx, false);
+        app.load_saved_dictionary(ctx);
         if !smoke_test {
             app.check_updates(ctx);
         }
@@ -488,7 +591,7 @@ impl PoetApp {
                     }
                     self.record_revision("Перезапуск после обновления");
                     self.schedule_stress();
-                    self.load_dictionary(ctx, false);
+                    self.load_saved_dictionary(ctx);
                     if !self.smoke_test {
                         self.check_updates(ctx);
                     }
@@ -557,6 +660,9 @@ impl PoetApp {
             recent_files: self.recent_files.clone(),
             file_path: self.file_path.clone(),
             compact_rhymes: self.compact_rhymes,
+            light_theme: self.light_theme,
+            fonts: self.fonts.preferences.clone(),
+            panels: self.panels,
             stress_marks: self.stress_marks.clone(),
             stress_mode: self.editor_tab == EditorTab::Stress,
             meter_mode: self.editor_tab == EditorTab::Meter,
@@ -623,7 +729,11 @@ impl PoetApp {
                     }
                 }
                 history::Event::Error(error) => self.history_error = Some(error),
-                history::Event::Catalogue(entries) => self.history_entries = entries,
+                history::Event::Catalogue(entries) => {
+                    self.history_entries = entries;
+                    self.revision_layout = Default::default();
+                    self.history_reveal = true;
+                }
                 history::Event::Preview(id, snapshot) => {
                     if self.history_selected.as_deref() == Some(&id) {
                         self.history_preview = Some(snapshot);
@@ -634,15 +744,17 @@ impl PoetApp {
     }
 
     fn history_window(&mut self, ctx: &egui::Context) {
+        let colors = colors_for(ctx);
         if !self.show_history {
+            self.history_reveal = true;
             return;
         }
         let mut open = true;
         let mut restore = None;
-        egui::Window::new("История правок")
+        egui::Window::new(windows::HISTORY)
             .open(&mut open)
             .default_size([830.0, 580.0])
-            .default_pos(egui::pos2(220.0, 90.0))
+            .default_pos(ctx.screen_rect().center() - egui::vec2(422.0, 302.0))
             .min_size([600.0, 360.0])
             .max_size(ctx.screen_rect().size() - egui::vec2(40.0, 40.0))
             .collapsible(false)
@@ -652,12 +764,10 @@ impl PoetApp {
                     "Версии хранятся на этом компьютере. Восстановление добавляет новую правку.",
                 );
                 if let Some(error) = &self.history_error {
-                    ui.colored_label(Color32::LIGHT_RED, error);
+                    ui.colored_label(colors.error, error);
                 }
                 baseline::controls(ui, false, |ui| {
-                    if ui
-                        .checkbox(&mut self.history_all, "Все документы и сеансы")
-                        .changed()
+                    if panel_checkbox(ui, &mut self.history_all, "Все документы и сеансы").changed()
                     {
                         self.history_limit = 200;
                         self.history_selected = None;
@@ -676,97 +786,22 @@ impl PoetApp {
                     }
                 });
                 ui.separator();
-                let selected_summary = self
-                    .history_entries
-                    .iter()
-                    .find(|entry| Some(&entry.id) == self.history_selected.as_ref())
-                    .cloned();
+                let mut selected_summary = None;
                 let height = (ctx.screen_rect().height() - 290.0).clamp(160.0, 420.0);
                 ui.horizontal_top(|ui| {
                     ui.allocate_ui_with_layout(
                         egui::vec2(280.0, height),
                         egui::Layout::top_down(egui::Align::LEFT),
                         |ui| {
-                            egui::ScrollArea::vertical()
-                                .id_salt("revision_list")
-                                .max_height(height)
-                                .show(ui, |ui| {
-                                    let mut entries = self
-                                        .history_entries
-                                        .iter()
-                                        .filter(|entry| {
-                                            self.history_all || entry.document == self.document_id
-                                        })
-                                        .peekable();
-                                    if entries.peek().is_none() {
-                                        ui.label("Список пока пуст. Обновите после записи правок.");
-                                    }
-                                    for entry in entries.by_ref().take(self.history_limit) {
-                                        let label = format!(
-                                            "{} · {}\n{} · {} знаков",
-                                            revision_date(entry.time),
-                                            entry.title,
-                                            entry.reason,
-                                            entry.chars
-                                        );
-                                        if ui
-                                            .selectable_label(
-                                                self.history_selected.as_ref() == Some(&entry.id),
-                                                label,
-                                            )
-                                            .clicked()
-                                        {
-                                            self.history_selected = Some(entry.id.clone());
-                                            self.history_preview = None;
-                                            if let Some(history) = &self.history {
-                                                history.preview(&entry.id);
-                                            }
-                                        }
-                                    }
-                                    if entries.next().is_some()
-                                        && ui.button("Показать ещё 200").clicked()
-                                    {
-                                        self.history_limit += 200;
-                                    }
-                                });
+                            selected_summary = self.revision_list(ui, height);
                         },
                     );
                     ui.allocate_ui_with_layout(
                         egui::vec2(ui.available_width().max(200.0), height),
                         egui::Layout::top_down(egui::Align::LEFT),
                         |ui| {
-                            if let (Some(summary), Some(snapshot)) =
-                                (&selected_summary, &self.history_preview)
-                            {
-                                ui.label(RichText::new(&summary.title).strong());
-                                if !snapshot.stress_marks.is_empty() {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Ручных отметок ударения: {}",
-                                            snapshot.stress_marks.len()
-                                        ))
-                                        .small()
-                                        .color(MUTED),
-                                    );
-                                }
-                                if let Some(path) = &summary.path {
-                                    ui.label(
-                                        RichText::new(path.display().to_string())
-                                            .small()
-                                            .color(MUTED),
-                                    );
-                                }
-                                egui::ScrollArea::both()
-                                    .id_salt("revision_preview")
-                                    .max_height(height - 70.0)
-                                    .show(ui, |ui| {
-                                        let mut text = snapshot.text.as_str();
-                                        ui.add(
-                                            multiline_input(ui, &mut text)
-                                                .desired_width(ui.available_width())
-                                                .font(egui::TextStyle::Monospace),
-                                        );
-                                    });
+                            if let Some(summary) = &selected_summary {
+                                self.revision_preview(ui, summary);
                             } else {
                                 ui.label("Выберите версию для просмотра.");
                             }
@@ -779,7 +814,7 @@ impl PoetApp {
                     .is_some_and(|s| s.document == self.document_id);
                 if ui
                     .add_enabled(
-                        self.history_preview.is_some(),
+                        selected_summary.is_some() && self.history_preview.is_some(),
                         egui::Button::new(if current {
                             "Восстановить эту версию"
                         } else {
@@ -841,7 +876,7 @@ impl PoetApp {
             .updates_button_rect
             .map(|rect| rect.right_bottom() + egui::vec2(0.0, 8.0))
             .unwrap_or_else(|| ctx.screen_rect().right_top() + egui::vec2(-20.0, 55.0));
-        egui::Window::new("Обновления Poetrhymer")
+        egui::Window::new(windows::UPDATES)
             .open(&mut open)
             .pivot(egui::Align2::RIGHT_TOP)
             .fixed_pos(position)
@@ -874,6 +909,9 @@ impl PoetApp {
     fn set_status(&mut self, message: impl Into<String>, error: bool) {
         self.status = message.into();
         self.status_is_error = error;
+        if self.focus_mode.active {
+            self.focus_mode.feedback_until = Some(Instant::now() + Duration::from_secs(3));
+        }
     }
 
     fn is_dirty(&self) -> bool {
@@ -881,31 +919,9 @@ impl PoetApp {
             || self.document_title != self.saved_title
     }
 
-    fn load_dictionary(&mut self, ctx: &egui::Context, refresh: bool) {
-        self.dictionary_ticket += 1;
-        self.dictionary_loading = true;
-        self.dictionary_error = None;
-        self.lexicon = None;
-        self.schedule_stress();
-        self.parts_of_speech.clear();
-        self.invalidate_search();
-        let folder = PathBuf::from(self.dictionary_folder.trim());
-        let ticket = self.dictionary_ticket;
-        let cache = storage::dictionary_cache();
-        let tx = self.tx.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let result = Lexicon::load_cached(&folder, Some(&cache), refresh).map(|lexicon| {
-                let parts = lexicon.parts_of_speech();
-                (Arc::new(lexicon), parts)
-            });
-            let _ = tx.send(Background::Dictionary(ticket, result));
-            ctx.request_repaint();
-        });
-        self.autosave_due = Some(Instant::now() + Duration::from_secs(1));
-    }
-
     fn invalidate_search(&mut self) {
+        self.focused_candidate = None;
+        self.focus_rhyme = false;
         self.search_ticket.fetch_add(1, Relaxed);
         self.search_loading = false;
         self.search_due = None;
@@ -975,19 +991,7 @@ impl PoetApp {
                     self.stress_analysis = Some(analysis);
                 }
                 Background::Dictionary(ticket, result) if ticket == self.dictionary_ticket => {
-                    self.dictionary_loading = false;
-                    match result {
-                        Ok((lexicon, parts)) => {
-                            self.lexicon = Some(lexicon);
-                            self.parts_of_speech = parts;
-                            self.schedule_search();
-                            self.schedule_stress();
-                        }
-                        Err(error) => {
-                            self.dictionary_error = Some(error);
-                            self.show_dictionary = true;
-                        }
-                    }
+                    self.finish_dictionary_load(result);
                 }
                 Background::Search(ticket, candidates)
                     if ticket == self.search_ticket.load(Relaxed) =>
@@ -1039,10 +1043,17 @@ impl PoetApp {
         let span = line.last_word.clone().unwrap();
         let word = self.text[span.clone()].to_owned();
         self.syllable_count = core::syllables(&word).max(1);
+        if self.focus_mode.active {
+            self.focus_mode.rhymes = true;
+        } else {
+            self.auto_rhymes = Some(self.editor_tab);
+            self.folded_pins.rhymes = false;
+        }
         self.selection = Some(Selection {
             span,
             word,
             line: line.index,
+            suggested_anchor: core::suggest_anchor_in(&self.text, &lines, line.index),
             revision: self.revision,
         });
         if let Some(link) = self
@@ -1052,14 +1063,28 @@ impl PoetApp {
         {
             self.anchor = link.word.clone();
             self.anchor_line = link.anchor;
-        } else if let Some(index) = core::suggest_anchor_in(&self.text, &lines, line.index) {
-            self.anchor = self.text[lines[index].last_word.clone().unwrap()].to_owned();
-            self.anchor_line = Some(index);
         } else {
-            self.anchor.clear();
-            self.anchor_line = None;
+            self.use_suggested_anchor();
         }
         self.schedule_search();
+    }
+
+    fn use_suggested_anchor(&mut self) {
+        self.anchor_line = self.selection.as_ref().and_then(|s| s.suggested_anchor);
+        self.anchor = self
+            .anchor_line
+            .and_then(|i| self.parsed.get(i)?.last_word.clone())
+            .map(|span| self.text[span].to_owned())
+            .unwrap_or_default();
+    }
+
+    fn forget_anchor(&mut self, target: usize) {
+        let before = self.rhyme_links.len();
+        self.rhyme_links.retain(|link| link.target != target);
+        if before != self.rhyme_links.len() {
+            self.autosave_due = Some(Instant::now() + Duration::from_millis(800));
+            self.record_revision("Автоматическая опора");
+        }
     }
 
     fn remember_anchor(&mut self) {
@@ -1067,6 +1092,11 @@ impl PoetApp {
             return;
         };
         let target = selection.line;
+        // Keep an empty draft editable, but never let it override the next suggestion.
+        if self.anchor.trim().is_empty() {
+            self.forget_anchor(target);
+            return;
+        }
         self.rhyme_links.retain(|link| link.target != target);
         if let Some(link) =
             core::RhymeLink::new(&self.text, target, self.anchor_line, self.anchor.clone())
@@ -1113,6 +1143,7 @@ impl PoetApp {
             .retain(|link| link.matches_lines(&self.text, &self.parsed));
         self.revision += 1;
         self.selection = None;
+        self.focus_mode.rhymes = false;
         self.anchor_line = None;
         self.invalidate_search();
         self.autosave_due = Some(Instant::now() + Duration::from_millis(800));
@@ -1270,6 +1301,7 @@ impl PoetApp {
                 self.after_document_change("Замена рифмы");
                 self.requested_cursor = Some(core::byte_to_char(&self.text, target_start));
                 self.select_word(target_start);
+                self.focus_mode.rhymes = false;
                 self.anchor = anchor;
                 self.anchor_line = anchor_line;
                 if was_manual {
@@ -1387,6 +1419,7 @@ impl PoetApp {
     }
 
     fn replace_document(&mut self, text: String, path: Option<PathBuf>) {
+        self.auto_rhymes = None;
         self.confirm_recovered = false;
         self.fallback_revision = None;
         self.find = Default::default();
@@ -1409,7 +1442,7 @@ impl PoetApp {
         self.last_typing = None;
         self.after_document_change("Открытие / новый документ");
         self.requested_cursor = Some(0);
-        self.set_status("Выберите слово в конце строки для подбора рифмы.", false);
+        self.set_status("", false);
     }
 
     fn open(&mut self, ctx: &egui::Context) {
@@ -1422,6 +1455,7 @@ impl PoetApp {
     }
 
     fn toolbar(&mut self, ctx: &egui::Context) {
+        let colors = colors_for(ctx);
         egui::TopBottomPanel::top("toolbar")
             .exact_height(65.0)
             .show(ctx, |ui| {
@@ -1435,7 +1469,7 @@ impl PoetApp {
                 ui.add_space(10.0 - extra_height * 0.5);
                 ui.horizontal(|ui| {
                     ui.add_space(12.0);
-                    let title_font = verse_font(28.0);
+                    let title_font = fonts::heading(28.0);
                     let draft_title = self.document_title.as_deref().unwrap_or("Новый текст");
                     let name = self
                         .file_path
@@ -1443,49 +1477,43 @@ impl PoetApp {
                         .and_then(std::path::Path::file_name)
                         .map(|name| name.to_string_lossy())
                         .unwrap_or_else(|| draft_title.into());
-                    let title_width = (ui.available_width() - 640.0).max(50.0);
+                    let buttons = ui.painter().layout_no_wrap(
+                        "ОткрытьСохранитьЕщё".into(),
+                        egui::TextStyle::Button.resolve(ui.style()),
+                        colors.ink,
+                    );
+                    let reserve = (buttons.size().x + 166.0).max(330.0);
+                    let title_width = (ui.available_width() - reserve).max(50.0);
                     ui.allocate_ui_with_layout(
                         egui::vec2(title_width, ui.cursor().height()),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
                             ui.spacing_mut().item_spacing.y = 0.0;
                             ui.horizontal(|ui| {
-                                let title =
-                                    RichText::new(name).font(title_font.clone()).color(ACCENT);
+                                let title = RichText::new(name)
+                                    .font(title_font.clone())
+                                    .color(colors.ink);
                                 toolbar_title(ui, title, self.file_path.as_deref(), extra_height);
                                 if self.is_dirty() {
-                                    ui.label(RichText::new("•").color(ACCENT));
+                                    ui.label(RichText::new("•").color(colors.accent));
                                 }
                             });
                             if let Some(date) = saved {
                                 let caption =
                                     RichText::new(format!("Последнее сохранение — {date}"))
                                         .small()
-                                        .color(MUTED);
+                                        .color(colors.muted);
                                 ui.add(egui::Label::new(caption).truncate());
                             }
                         },
                     );
                     baseline::right_buttons(ui, title_font, |ui| {
                         ui.add_space(12.0);
-                        let updates_button = ui.button("Обновления");
-                        self.updates_button_rect = Some(updates_button.rect);
-                        if updates_button.clicked() {
-                            self.show_updates = !self.show_updates;
-                        }
-                        if ui.button("Словарь").clicked() {
-                            self.show_dictionary = !self.show_dictionary;
-                        }
-                        if ui.button("История").clicked() {
-                            self.show_history = !self.show_history;
-                            if let Some(history) = &self.history {
-                                history.catalogue();
-                            }
-                        }
+                        self.more_menu(ui);
                         if ui
                             .add(
-                                egui::Button::new(RichText::new("Сохранить").color(CANVAS))
-                                    .fill(ACCENT),
+                                egui::Button::new(RichText::new("Сохранить").color(colors.canvas))
+                                    .fill(colors.accent),
                             )
                             .on_hover_text("Ctrl+S · Сохранить как… Ctrl+Shift+S")
                             .clicked()
@@ -1498,7 +1526,7 @@ impl PoetApp {
                             .add(
                                 egui::Button::new("")
                                     .min_size(egui::vec2(
-                                        RECENT_ARROW_WIDTH + 2.0 * ui.spacing().button_padding.x,
+                                        MENU_ARROW_WIDTH + 2.0 * ui.spacing().button_padding.x,
                                         baseline::button_height(ui),
                                     ))
                                     .corner_radius(egui::CornerRadius {
@@ -1526,9 +1554,6 @@ impl PoetApp {
                         if open.clicked() {
                             self.open(ctx);
                         }
-                        if ui.button("Новый").clicked() {
-                            self.request_action(PendingAction::New, ctx);
-                        }
                     });
                 });
             });
@@ -1542,15 +1567,7 @@ impl PoetApp {
                 "Последние открытые файлы",
             )
         });
-        let center = arrow.rect.center();
-        ui.painter().add(egui::Shape::line(
-            vec![
-                center + egui::vec2(-RECENT_ARROW_WIDTH * 0.5, -2.0),
-                center + egui::vec2(0.0, 2.0),
-                center + egui::vec2(RECENT_ARROW_WIDTH * 0.5, -2.0),
-            ],
-            Stroke::new(1.5_f32, INK),
-        ));
+        menu_arrow(ui, arrow.rect.center());
 
         let id = arrow.id.with("recent_files");
         if arrow.clicked() {
@@ -1577,14 +1594,15 @@ impl PoetApp {
     }
 
     fn outline(&mut self, ctx: &egui::Context) {
+        let colors = colors_for(ctx);
         egui::SidePanel::left("outline")
-            .default_width(175.0)
-            .width_range(150.0..=250.0)
-            .frame(egui::Frame::new().fill(PANEL).inner_margin(12))
+            .default_width(chrome::OUTLINE_WIDTH)
+            .width_range(chrome::OUTLINE_RANGE)
+            .frame(egui::Frame::new().fill(colors.panel))
             .show(ctx, |ui| {
-                ui.add_space(20.0);
-                ui.label(RichText::new("Структура").size(17.0).strong().color(MUTED));
-                ui.add_space(14.0);
+                let mut column = self.side_column(ui, chrome::Side::Left, 12.0);
+                let ui = &mut column;
+                ui.add_space(4.0);
                 let lines = self.parsed.clone();
                 let sections: Vec<_> = lines
                     .iter()
@@ -1599,7 +1617,7 @@ impl PoetApp {
                         RichText::new(
                             "Заголовки: [Куплет], **Припев** или # Название отдельной строкой.",
                         )
-                        .color(MUTED)
+                        .color(colors.muted)
                         .size(13.0),
                     );
                 }
@@ -1620,290 +1638,6 @@ impl PoetApp {
                             }
                         }
                     });
-            });
-    }
-
-    fn rhyme_panel(&mut self, ctx: &egui::Context) {
-        egui::SidePanel::right("rhymes").default_width(335.0).width_range(290.0..=460.0).frame(egui::Frame::new().fill(PANEL).inner_margin(16)).show(ctx, |ui| {
-            let reserve=if self.chosen.is_some(){320.}else{185.};
-            egui::ScrollArea::vertical().id_salt("rhyme_settings")
-                .max_height((ui.available_height()-reserve).max(120.))
-                .auto_shrink([false,true])
-                .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y=4.;
-            ui.label(RichText::new("Рифмы").font(verse_font(25.0)));
-            ui.separator();
-            let Some(selection) = &self.selection else {
-                ui.add_space(38.0);
-                if self.dictionary_error.is_some() {
-                    ui.label("Для подбора рифм подключите словарь Rhymes 3.");
-                    if ui.button("Подключить словарь").clicked() { self.show_dictionary = true; }
-                    return;
-                }
-                egui::Frame::new().fill(SURFACE).corner_radius(8).inner_margin(14).show(ui, |ui| {
-                    ui.label(RichText::new("Подобрать рифму").size(17.0).color(INK));
-                    ui.add_space(3.0);
-                    ui.label(RichText::new("Нажмите на последнее слово строки, чтобы увидеть варианты замены.").color(MUTED));
-                });
-                return;
-            };
-            replacement_heading(ui, &selection.word);
-            let lines=self.parsed.clone();
-            let numbers = core::verse_numbers(&self.text, &lines);
-            let line_syllables = lines.get(selection.line).map_or(0, |line| line.syllables);
-            ui.label(RichText::new(core::line_label(&numbers, selection.line)).color(MUTED).size(12.0));
-            ui.label(RichText::new(format!("Слоги: в слове {} · в строке {}", core::syllables(&selection.word), line_syllables)).color(MUTED).size(12.0));
-            let selected_line = selection.line;
-            ui.add_space(8.0);
-            let manual = self.rhyme_links.iter().any(|link| link.target == selected_line);
-            if anchor_heading(ui, manual) {
-                self.rhyme_links.retain(|link| link.target != selected_line);
-                self.record_revision("Автоматическая опора");
-                self.autosave_due = Some(Instant::now() + Duration::from_millis(800));
-                let at = self.selection.as_ref().unwrap().span.start;
-                self.select_word(at);
-            }
-            ui.label("Рифма к слову");
-            if ui.add(
-                singleline_input(ui, &mut self.anchor)
-                    .id("rhyme_anchor".into())
-                    .desired_width(f32::INFINITY)
-                    .hint_text("Например, спеша́")
-            ).changed() {
-                self.anchor_line = None;
-                self.remember_anchor();
-                self.schedule_search();
-            }
-            let unaccented: String = self.anchor.chars().filter(|c| *c != '\u{301}').collect();
-            let mut stress_choice = None;
-            if stress::needs_mark(&unaccented) {
-                let selected_stress = core::explicit_stress(&self.anchor).or_else(|| {
-                    saved_anchor_stress(&self.text, self.anchor_line, self.anchor.trim(), &self.stress_marks)
-                });
-                let known = stress::dictionary_choices(&unaccented, self.lexicon.as_deref());
-                stress_choice = dictionary_stress_row(ui, &unaccented, &known, selected_stress);
-                if let (_, Some(choice)) = manual_stress_row(ui, &unaccented, selected_stress) {
-                    stress_choice = Some(choice);
-                }
-            }
-            if let Some(stress) = stress_choice {
-                self.anchor = core::with_stress(&unaccented, stress);
-                self.remember_anchor();
-                self.schedule_search();
-            }
-            let mut anchor_choice = None;
-            egui::ComboBox::from_id_salt("anchor_line")
-                .width(ui.available_width() - 8.0)
-                .selected_text(self.anchor_line.map(|line| format!("Из {}", core::line_label(&numbers, line))).unwrap_or_else(|| "Выбрать строку-опору".into()))
-                .show_ui(ui, |ui| {
-                    for line in lines.iter() {
-                        if line.index == selected_line { continue }
-                        if let Some(span) = &line.last_word {
-                            let word = &self.text[span.clone()];
-                            if ui.selectable_label(self.anchor_line == Some(line.index), format!("{} · {}", core::line_label(&numbers, line.index), word)).clicked() {
-                                anchor_choice = Some((line.index, word.to_owned()));
-                            }
-                        }
-                    }
-                });
-            if let Some((line, word)) = anchor_choice {
-                self.anchor_line = Some(line);
-                self.anchor = word;
-                self.remember_anchor();
-                self.schedule_search();
-            }
-            if let Some(index) = self.anchor_line {
-                if let Some(line) = lines.get(index) {
-                    ui.label(RichText::new(self.text[line.span.clone()].trim()).small().color(MUTED));
-                }
-            }
-            ui.add_space(5.0);
-            let mut filter_changed = false;
-            baseline::controls(ui, false, |ui| {
-                filter_changed |= ui.checkbox(&mut self.match_syllables, "Слогов в слове").on_hover_text("Число слогов в варианте замены. Изначально берётся из заменяемого слова.").changed();
-                filter_changed |= ui.add_enabled(self.match_syllables, egui::DragValue::new(&mut self.syllable_count).range(1..=20)).changed();
-            });
-            egui::ComboBox::from_id_salt("part_of_speech")
-                .width(ui.available_width() - 8.0)
-                .selected_text(if self.part_of_speech.is_empty() { "Любая часть речи" } else { &self.part_of_speech })
-                .show_ui(ui, |ui| {
-                    filter_changed |= ui.selectable_value(&mut self.part_of_speech, String::new(), "Любая часть речи").changed();
-                    for part in &self.parts_of_speech {
-                        filter_changed |= ui.selectable_value(&mut self.part_of_speech, part.clone(), part).changed();
-                    }
-                });
-            egui::ComboBox::from_id_salt("rhyme_quality")
-                .width(ui.available_width() - 8.0)
-                .selected_text(self.rhyme_mode.label())
-                .show_ui(ui, |ui| {
-                    for mode in core::RhymeMode::MODES {
-                        if ui.selectable_value(&mut self.rhyme_mode,mode,mode.label()).changed(){
-                            self.chosen=None;
-                            self.rhyme_page=0;
-                        }
-                    }
-                }).response.on_hover_text("Сначала более точные рифмы, при равном качестве — более частые. «Наилучшие» расширяет выбор до 50 вариантов, включая весь последний уровень.");
-            if filter_changed { self.schedule_search(); }
-            ui.separator();
-            });
-            if self.selection.is_none(){return;}
-            let visible_count = self.rhyme_mode.count(&self.candidates);
-            if self.dictionary_loading {
-                ui.horizontal(|ui| { ui.spinner(); ui.label("Подготавливаем словарь Rhymes…"); });
-            } else if self.dictionary_error.is_some() {
-                ui.colored_label(Color32::LIGHT_RED, "Словарь не подключён");
-                if ui.button("Подключить словарь").clicked() { self.show_dictionary = true; }
-            } else if self.anchor.trim().is_empty() {
-                ui.label(RichText::new("Выберите строку-опору или введите слово.").color(MUTED));
-            } else if self.search_loading || self.search_due.is_some() {
-                ui.horizontal(|ui| { ui.spinner(); ui.label("Ищем созвучия…"); });
-            } else if visible_count == 0 {
-                ui.label(RichText::new("Нет подходящих вариантов. Попробуйте снять фильтры или указать ударение в опорном слове.").color(MUTED));
-            } else {
-                let exact=core::RhymeMode::Exact.count(&self.candidates);
-                if rhyme_counts(ui, visible_count, exact, self.candidates.len()) {
-                    self.rhyme_mode = core::RhymeMode::All;
-                    self.rhyme_page = 0;
-                    self.chosen = None;
-                }
-            }
-            self.rhyme_results(ui, ctx);
-        });
-    }
-
-    fn rhyme_results(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let old_view = self.compact_rhymes;
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.compact_rhymes, false, "Список");
-            ui.selectable_value(&mut self.compact_rhymes, true, "Компактно")
-                .on_hover_text("Плотный массив слов с переносом по ширине панели");
-        });
-        if old_view != self.compact_rhymes {
-            self.autosave_due = Some(Instant::now() + Duration::from_millis(800));
-            self.reveal_candidate = true;
-        }
-        const PAGE: usize = 100;
-        let total = self.rhyme_mode.count(&self.candidates);
-        let pages = total.div_ceil(PAGE).max(1);
-        if self.reveal_candidate {
-            if let Some(i) = self.chosen {
-                self.rhyme_page = i / PAGE;
-            }
-        }
-        self.rhyme_page = self.rhyme_page.min(pages - 1);
-        if pages > 1 {
-            baseline::controls(ui, false, |ui| {
-                let mut page = self.rhyme_page + 1;
-                if ui
-                    .add_enabled(page > 1, egui::Button::new("Назад"))
-                    .clicked()
-                {
-                    page -= 1;
-                }
-                ui.add(egui::DragValue::new(&mut page).range(1..=pages))
-                    .on_hover_text("Номер страницы");
-                ui.label(RichText::new(format!("из {pages}")).text_style(egui::TextStyle::Button));
-                if ui
-                    .add_enabled(page < pages, egui::Button::new("Далее"))
-                    .clicked()
-                {
-                    page += 1;
-                }
-                if page != self.rhyme_page + 1 {
-                    self.rhyme_page = page - 1;
-                    self.chosen = None;
-                }
-            });
-        }
-        let start = self.rhyme_page * PAGE;
-        let end = (start + PAGE).min(total);
-        let preview = self
-            .chosen
-            .and_then(|index| self.candidates.get(index))
-            .and_then(|candidate| {
-                self.selection.as_ref().and_then(|selection| {
-                    let line = &self.parsed.get(selection.line)?.span;
-                    let span = selection.span.start.checked_sub(line.start)?
-                        ..selection.span.end.checked_sub(line.start)?;
-                    core::replace_word(
-                        self.text.get(line.clone())?,
-                        span,
-                        replacement_spelling(&selection.word, candidate),
-                    )
-                    .ok()
-                    .map(|text| text.trim().to_owned())
-                })
-            });
-        // Measure and allocate the real footer first; no empty fixed-height reserve.
-        if let Some(preview) = preview {
-            egui::TopBottomPanel::bottom("rhyme_preview_footer")
-                .resizable(false)
-                .frame(
-                    egui::Frame::new()
-                        .fill(ui.visuals().panel_fill)
-                        .inner_margin(egui::Margin::symmetric(0, 8)),
-                )
-                .show_separator_line(true)
-                .show_inside(ui, |ui| {
-                    ui.label(RichText::new("ПРЕДПРОСМОТР").size(12.0).color(MUTED));
-                    egui::ScrollArea::vertical()
-                        .id_salt("rhyme_preview_text")
-                        .max_height(60.0)
-                        .min_scrolled_height(0.0)
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(&preview).size(17.0).color(ACCENT));
-                        });
-                    if ui
-                        .add_sized(
-                            [ui.available_width(), baseline::button_height(ui)],
-                            egui::Button::new("Заменить слово").fill(Color32::from_rgb(85, 66, 40)),
-                        )
-                        .clicked()
-                    {
-                        self.apply_candidate();
-                    }
-                });
-        }
-        if self.candidates.is_empty() {
-            return;
-        }
-        let compact = self.compact_rhymes;
-        let reveal = std::mem::take(&mut self.reveal_candidate);
-        egui::ScrollArea::vertical()
-            .id_salt(("rhyme_results", compact, self.rhyme_page, self.rhyme_mode.label(), self.search_ticket.load(Relaxed)))
-            .animated(false)
-            .auto_shrink([false, false])
-            .min_scrolled_height(0.0)
-            .max_height(ui.available_height().max(1.0))
-            .show(ui, |ui| {
-                let mut render = |ui: &mut egui::Ui| {
-                    for index in start..end {
-                        let candidate = &self.candidates[index];
-                        let selected = self.chosen == Some(index);
-                        let response = rhyme_button(ui, candidate, compact, selected)
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(format!(
-                                "{} · {} слогов · {}\n{} рифма · частотный код {} (0 — самые частые)",
-                                candidate.stressed, candidate.syllables, candidate.part_of_speech,core::Quality::of(candidate.score).label(),candidate.frequency
-                            ));
-                        if selected && reveal {
-                            response.scroll_to_me(Some(egui::Align::Center));
-                        }
-                        if response.clicked() {
-                            self.chosen = Some(index);
-                            self.reveal_candidate = true;
-                            ctx.request_repaint();
-                        }
-                    }
-                };
-                if compact {
-                    ui.scope(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                        ui.horizontal_wrapped(&mut render);
-                    });
-                } else {
-                    render(ui);
-                }
             });
     }
 
@@ -2022,14 +1756,7 @@ impl PoetApp {
             return;
         };
         let byte = core::char_to_byte(&self.text, range.primary.index);
-        if let Some(span) = stress::word_at(&self.text, byte) {
-            if !stress::needs_mark(&self.text[span.clone()]) {
-                return;
-            }
-            self.stress_selected = Some(span.start);
-            self.stress_popup_pos = ctx.screen_rect().center() - egui::vec2(150.0, 80.0);
-            self.stress_focus = true;
-        }
+        self.open_stress_at_byte(ctx, byte, None);
     }
 
     fn word_stress_options(
@@ -2040,7 +1767,7 @@ impl PoetApp {
         vowels: &[usize],
     ) {
         ui.horizontal_wrapped(|ui| {
-            for (index, &vowel) in vowels.iter().enumerate() {
+            for &vowel in vowels {
                 let response = stress_option(
                     ui,
                     &token.word,
@@ -2049,10 +1776,6 @@ impl PoetApp {
                     token.choices.contains(&vowel),
                     FontId::proportional(18.0),
                 );
-                if self.stress_focus && index == 0 {
-                    response.request_focus();
-                    self.stress_focus = false;
-                }
                 if response.clicked() {
                     self.set_word_stress(token.span.start, Some(vowel));
                     self.close_stress_popup(ctx);
@@ -2067,9 +1790,11 @@ impl PoetApp {
         if let Some(id) = self.poem_editor_id {
             ctx.memory_mut(|memory| memory.request_focus(id));
         }
+        self.restore_meter_focus(ctx);
     }
 
     fn stress_window(&mut self, ctx: &egui::Context) {
+        let colors = colors_for(ctx);
         let Some(start) = self
             .stress_selected
             .filter(|_| self.editor_tab != EditorTab::Format)
@@ -2092,7 +1817,7 @@ impl PoetApp {
         let mut open =
             !ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         egui::Window::new("Ударение в слове")
-            .id(egui::Id::new("word_stress"))
+            .id(egui::Id::new(windows::STRESS_ID))
             .open(&mut open)
             .fixed_pos(self.stress_popup_pos)
             .constrain_to(ctx.screen_rect())
@@ -2101,11 +1826,21 @@ impl PoetApp {
             .collapsible(false)
             .show(ctx, |ui| {
                 let Some(token) = token else {
+                    // Do not insert a newline in the poem while the chooser is loading.
+                    if let Some(id) = self.poem_editor_id {
+                        ctx.memory_mut(|memory| memory.surrender_focus(id));
+                    }
                     ui.spinner();
                     ui.label("Обновляем разметку…");
                     return;
                 };
-                let (_, manual_choice) = manual_stress_word(ui, &token.word, token.selected);
+                let (_, manual_choice) = manual_stress_word(
+                    ui,
+                    &token.word,
+                    token.selected,
+                    std::mem::take(&mut self.stress_focus),
+                    self.stress_origin.as_ref().map(|origin| origin.vowel),
+                );
                 if let Some(vowel) = manual_choice {
                     self.set_word_stress(start, Some(vowel));
                     self.close_stress_popup(ctx);
@@ -2123,12 +1858,12 @@ impl PoetApp {
                     ui.label(
                         RichText::new("Выбор другой гласной заменит знак в исходном слове.")
                             .small()
-                            .color(MUTED),
+                            .color(colors.muted),
                     );
                 }
-                if token.choices.is_empty() {
+                if token.choices.is_empty() && token.source != stress::Source::Unknown {
                     ui.label("Словарных вариантов нет.");
-                } else {
+                } else if !token.choices.is_empty() {
                     ui.label("Из словаря Rhymes:");
                     self.word_stress_options(ui, ctx, &token, &token.choices);
                     if token
@@ -2155,16 +1890,16 @@ impl PoetApp {
                     }
                 });
                 ui.label(
-                    RichText::new("Нажмите на гласную сверху · Esc — закрыть")
-                        .small()
-                        .color(MUTED),
+                    RichText::new(
+                        "Выберите гласную мышью или стрелками ← →\n\
+                         Enter — применить · Tab — далее · Esc — закрыть",
+                    )
+                    .small()
+                    .color(colors.muted),
                 );
             });
         if !open {
-            self.stress_selected = None;
-            if let Some(id) = self.poem_editor_id {
-                ctx.memory_mut(|memory| memory.request_focus(id));
-            }
+            self.close_stress_popup(ctx);
         }
     }
 
@@ -2258,18 +1993,6 @@ impl PoetApp {
         self.set_status("Модель размера обновлена. Ctrl+Z — отменить.", false);
     }
 
-    fn inspect_meter_syllable(&mut self, byte: usize, ctx: &egui::Context) {
-        if let Some(word) = stress::word_at(&self.text, byte) {
-            if !stress::needs_mark(&self.text[word.clone()]) {
-                return;
-            }
-            self.stress_selected = Some(word.start);
-            self.stress_popup_pos = ctx.screen_rect().center() - egui::vec2(150.0, 80.0);
-            self.stress_focus = true;
-            self.autosave_due = Some(Instant::now() + Duration::from_millis(800));
-        }
-    }
-
     fn meter_panel(&mut self, ui: &mut egui::Ui) {
         let Some(analysis) = self.meter_analysis.clone() else {
             ui.horizontal(|ui| {
@@ -2337,8 +2060,7 @@ impl PoetApp {
                 let mut count = feet
                     .unwrap_or_else(|| meter::fit(line, model, None).feet)
                     .clamp(1, 32);
-                let toggled = ui
-                    .checkbox(&mut custom, "Стоп")
+                let toggled = panel_checkbox(ui, &mut custom, "Стоп")
                     .on_hover_text("Задать число стоп для выбранной области")
                     .changed();
                 let changed = ui
@@ -2365,6 +2087,7 @@ impl PoetApp {
         analysis: &meter::Analysis,
         line: &meter::Line,
     ) {
+        let colors = palette(ui);
         let section = &analysis.sections[line.section];
         let (detected, feet) = analysis.row_model(line, &self.meter_overrides);
         let manual = meter::resolve(&self.text, line.index, &self.meter_overrides);
@@ -2390,7 +2113,7 @@ impl PoetApp {
                 line.detected.name()
             ))
             .small()
-            .color(MUTED),
+            .color(colors.muted),
         )
         .on_hover_text(format!(
             "Заголовок секции: позиция {}. Автоматические оценки не переписывают ударения.",
@@ -2421,12 +2144,14 @@ impl PoetApp {
                     provenance,
                     estimate
                 ))
-                .color(ACCENT),
+                .color(colors.accent),
             );
-            ui.label(RichText::new(format!("Вне схемы: {} · пропущенных сильных позиций: {} · неподтверждённых слов: {}{}",fit.extra.len(),fit.missing.len(),line.uncertain_words,if fit.length_mismatch {" · длина не соответствует числу стоп"}else{""})).small().color(MUTED))
+            ui.label(RichText::new(format!("Вне схемы: {} · пропущенных сильных позиций: {} · неподтверждённых слов: {}{}",fit.extra.len(),fit.missing.len(),line.uncertain_words,if fit.length_mismatch {" · длина не соответствует числу стоп"}else{""})).small().color(colors.muted))
                 .on_hover_text("Пропуски сильных позиций бывают допустимым ритмическим вариантом. Совпадение с моделью — эвристическая оценка, не вероятность правильного ответа.");
         } else {
-            ui.label(RichText::new(format!("{} · {}", detected.name(), provenance)).color(ACCENT));
+            ui.label(
+                RichText::new(format!("{} · {}", detected.name(), provenance)).color(colors.accent),
+            );
         }
         egui::CollapsingHeader::new("Другие модели").id_salt("meter_alternatives").show(ui,|ui| {
             ui.horizontal_wrapped(|ui| { for fit in &line.candidates {
@@ -2436,90 +2161,77 @@ impl PoetApp {
         });
     }
 
+    fn workspace(&mut self, ctx: &egui::Context) {
+        self.stress_shortcuts(ctx);
+        if self.focus_mode.active {
+            self.focus_feedback(ctx);
+        } else {
+            self.toolbar(ctx);
+            if self.blocked() || self.allow_close || self.focus_mode.active {
+                ctx.request_repaint();
+                return;
+            }
+            self.status_bar(ctx);
+        }
+        self.rhyme_shortcuts(ctx);
+        let outline = self.outline_visible();
+        let rhymes = self.rhymes_visible();
+        if outline {
+            self.outline(ctx);
+        }
+        if rhymes {
+            self.rhyme_panel(ctx);
+        }
+        if !self.focus_mode.active {
+            self.work_bar(ctx, outline, rhymes);
+            // A tab can have different panel preferences. Rebuild the columns
+            // before presenting the new tab, without a frame of stale geometry.
+            if outline != self.outline_visible() || rhymes != self.rhymes_visible() {
+                ctx.request_discard("Reflow side panels");
+            }
+        }
+        #[cfg(feature = "smoke")]
+        if self.smoke_test && matches!(self.smoke_stage, 22 | 23) {
+            ctx.input_mut(|input| input.events.push(egui::Event::Copy));
+        }
+        self.editor(ctx);
+        self.restore_meter_focus(ctx);
+    }
+
     fn editor(&mut self, ctx: &egui::Context) {
+        let colors = colors_for(ctx);
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(CANVAS)
-                    .inner_margin(22.0),
-            )
-            .show(ctx, |ui| {
-                egui::Frame::new().fill(PANEL).corner_radius(8).inner_margin(6).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Найти").on_hover_text("Найти в тексте · Ctrl+F").clicked() {
-                        self.find.show(ctx);
-                    }
-                    if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("Отменить").wrap_mode(egui::TextWrapMode::Extend))
-                        .on_hover_text("Отменить последнюю правку · Ctrl+Z").clicked() {
-                        self.undo();
-                    }
-                    if ui.add_enabled(!self.redo.is_empty(), egui::Button::new("Повторить").wrap_mode(egui::TextWrapMode::Extend))
-                        .on_hover_text("Повторить отменённую правку · Ctrl+Y / Ctrl+Shift+Z").clicked() {
-                        self.redo();
-                    }
-                    if self.editor_tab == EditorTab::Format && ui.button("Применить форматирование").on_hover_text("Убрать Markdown, извлечь название и оформить заголовки секций").clicked() {
-                        self.format_document();
-                    }
-                    if self.editor_tab == EditorTab::Stress && ui.add_enabled(self.stress_analysis.is_some(), egui::Button::new("Скопировать с ударениями")).on_hover_text("Скопировать выделенный фрагмент или весь текст").clicked() {
-                        self.copy_stress(ctx);
-                    }
-                });
-                });
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    for (tab, title) in [(EditorTab::Format,"Форматирование"), (EditorTab::Stress,"Ударения"), (EditorTab::Meter,"Размер")] {
-                        let active = self.editor_tab == tab;
-                        let button = egui::Button::new(RichText::new(title).size(16.0).color(if active { ACCENT } else { INK }))
-                            .selected(active).fill(if active { SURFACE } else { CANVAS }).stroke(Stroke::NONE).min_size(egui::vec2(84.0, 36.0));
-                        let response = ui.add(button);
-                        if active {
-                            ui.painter().hline(response.rect.x_range(), response.rect.bottom()-1.0, Stroke::new(2.0_f32, ACCENT));
-                        }
-                        if response.clicked() && !active {
-                            self.editor_tab = tab;
-                            self.stress_selected = None;
-                            self.schedule_stress();
-                            self.autosave_due = Some(Instant::now() + Duration::from_millis(800));
-                        }
-                    }
-                });
-                ui.separator();
+            .frame(egui::Frame::new().fill(colors.canvas).inner_margin(22.0))
+            .show(ctx, |root| {
+                let mut column = self.editor_column(root);
+                let ui = &mut column;
                 if self.find.open {
-                    if let Some(offset) = self.find.bar(ui, &self.text, self.revision, self.poem_editor_id) {
+                    if let Some(offset) =
+                        self.find
+                            .bar(ui, &self.text, self.revision, self.poem_editor_id)
+                    {
                         self.requested_scroll = Some(core::byte_to_char(&self.text, offset));
                     }
                 }
-                if self.editor_tab == EditorTab::Stress {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Подсвечены слова без выбранного ударения · клик по слову или Ctrl+Enter — варианты").small().color(MUTED));
-                        if let Some(analysis) = &self.stress_analysis {
-                            let pending = |source| analysis.tokens.iter().filter(|token| token.source == source && stress::needs_mark(&token.word)).count();
-                            ui.label(RichText::new(format!("Неоднозначно: {} · нет в словаре: {}", pending(stress::Source::Ambiguous), pending(stress::Source::Unknown))).small().color(ACCENT));
-                        } else { ui.spinner(); }
-                    });
+                if self.editor_tab == EditorTab::Stress && !self.focus_mode.active {
+                    self.stress_summary(ui);
                 }
-                if self.editor_tab == EditorTab::Meter {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.selectable_value(&mut self.meter_symbols, false, "По слогам");
-                        ui.selectable_value(&mut self.meter_symbols, true, "Схема");
-                        // egui replaces button padding with (2, 0) inside menus.
-                        let padding = ui.spacing().button_padding;
-                        ui.menu_button("Настройки размера", |ui| {
-                            ui.spacing_mut().button_padding = padding;
-                            self.meter_panel(ui);
-                        });
-                    });
-                    meter_grid::legend(ui, self.meter_symbols);
+                let caption_slot = if self.editor_tab == EditorTab::Meter && !self.focus_mode.active
+                {
+                    meter_grid::legend(ui, self.meter_symbols)
+                } else {
+                    None
+                };
+                if ui.cursor().top() > ui.max_rect().top() {
+                    ui.add_space(16.0);
                 }
-                ui.add_space(16.0);
                 let editor_id = ui.make_persistent_id("poem_text");
                 self.poem_editor_id = Some(editor_id);
                 if let Some(cursor) = self.requested_cursor.take() {
                     focus_poem_cursor(ctx, editor_id, cursor);
                 }
                 let previous_title = self.document_title.clone();
-#[cfg(feature="smoke")]
+                #[cfg(feature = "smoke")]
                 if self.smoke_test && matches!(self.smoke_stage, 6 | 8 | 10) {
                     let mut state = egui::TextEdit::load_state(ctx, editor_id).unwrap_or_default();
                     let count = self.text.chars().count();
@@ -2529,7 +2241,11 @@ impl PoetApp {
                             egui::text::CCursor::new(count),
                         )
                     } else {
-                        let at = if self.smoke_stage == 10 { core::byte_to_char(&self.text,self.text.find("полями").unwrap()) } else { count };
+                        let at = if self.smoke_stage == 10 {
+                            core::byte_to_char(&self.text, self.text.find("полями").unwrap())
+                        } else {
+                            count
+                        };
                         egui::text::CCursorRange::one(egui::text::CCursor::new(at))
                     };
                     state.cursor.set_char_range(Some(range));
@@ -2539,71 +2255,143 @@ impl PoetApp {
                         FORMAT_DRAFT
                     } else if self.smoke_stage == 8 {
                         "\n# Бридж\nТихо\n"
-                    } else { "**ти́хими** " };
+                    } else {
+                        "**ти́хими** "
+                    };
                     ctx.input_mut(|input| input.events.push(egui::Event::Paste(draft.into())));
                     self.smoke_stage += 1;
                 }
                 let editor_focused = ui.memory(|memory| memory.has_focus(editor_id));
-                let copy_with_stress = self.editor_tab == EditorTab::Stress && editor_focused && self.pending_action.is_none()
+                let copy_with_stress = self.editor_tab == EditorTab::Stress
+                    && editor_focused
+                    && self.pending_action.is_none()
                     && ctx.input_mut(|input| {
                         let previous_len = input.events.len();
-                        input.events.retain(|event| !matches!(event, egui::Event::Copy));
+                        input
+                            .events
+                            .retain(|event| !matches!(event, egui::Event::Copy));
                         input.events.len() < previous_len
                     });
                 let mut pasted = false;
                 let mut pasted_accents = false;
                 let mut paste_bytes = None;
-                if editor_focused && ctx.input(|input| input.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))) {
+                if editor_focused
+                    && ctx.input(|input| {
+                        input
+                            .events
+                            .iter()
+                            .any(|e| matches!(e, egui::Event::Paste(_)))
+                    })
+                {
                     let range = egui::TextEdit::load_state(ctx, editor_id)
                         .and_then(|state| state.cursor.char_range())
-                        .map(|range| range.primary.index.min(range.secondary.index)..range.primary.index.max(range.secondary.index));
-                    let replaces_all = self.text.trim().is_empty() || range.as_ref()
-                        .is_some_and(|range| range.start == 0 && range.end == self.text.chars().count());
+                        .map(|range| {
+                            range.primary.index.min(range.secondary.index)
+                                ..range.primary.index.max(range.secondary.index)
+                        });
+                    let replaces_all = self.text.trim().is_empty()
+                        || range.as_ref().is_some_and(|range| {
+                            range.start == 0 && range.end == self.text.chars().count()
+                        });
                     let inline_position = range.as_ref().is_some_and(|range| {
                         let start = core::char_to_byte(&self.text, range.start);
                         let end = core::char_to_byte(&self.text, range.end);
-                        !self.text[..start].rsplit('\n').next().unwrap_or("").trim().is_empty()
-                            || !self.text[end..].split('\n').next().unwrap_or("").trim().is_empty()
+                        !self.text[..start]
+                            .rsplit('\n')
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .is_empty()
+                            || !self.text[end..]
+                                .split('\n')
+                                .next()
+                                .unwrap_or("")
+                                .trim()
+                                .is_empty()
                     });
                     let mut title = None;
                     ctx.input_mut(|input| {
                         for event in &mut input.events {
                             if let egui::Event::Paste(contents) = event {
-                                let formatted = if inline_position && !contents.contains(['\n', '\r']) {
-                                    formatter::FormattedPaste {text: formatter::format_inline(contents), title:None}
-                                } else { formatter::format_paste(contents, replaces_all && title.is_none()) };
+                                let formatted =
+                                    if inline_position && !contents.contains(['\n', '\r']) {
+                                        formatter::FormattedPaste {
+                                            text: formatter::format_inline(contents),
+                                            title: None,
+                                        }
+                                    } else {
+                                        formatter::format_paste(
+                                            contents,
+                                            replaces_all && title.is_none(),
+                                        )
+                                    };
                                 *contents = formatted.text;
                                 pasted_accents |= contents.contains('\u{301}');
                                 paste_bytes = (!pasted).then_some(contents.len());
-                                if formatted.title.is_some() { title = formatted.title; }
+                                if formatted.title.is_some() {
+                                    title = formatted.title;
+                                }
                                 pasted = true;
                             }
                         }
                     });
-                    if let Some(title) = title { self.document_title = Some(title); }
+                    if let Some(title) = title {
+                        self.document_title = Some(title);
+                    }
                 }
+                let tab = self.editor_tab;
                 let selected = self
                     .selection
                     .as_ref()
+                    .filter(|_| {
+                        (!self.focus_mode.active && tab != EditorTab::Stress)
+                            || self.rhymes_visible()
+                    })
                     .map(|selection| selection.span.clone());
-                let stress_highlights = self.stress_analysis.clone().filter(|_| self.editor_tab == EditorTab::Stress);
+                let stress_highlights = self
+                    .stress_analysis
+                    .clone()
+                    .filter(|_| self.editor_tab == EditorTab::Stress);
                 let analyzed_text = &self.stress_text;
                 let find = &self.find;
                 let inline_meter = self.editor_tab == EditorTab::Meter;
                 let syllables = inline_meter && !self.meter_symbols;
                 let hide_accents = self.editor_tab == EditorTab::Format;
+                let hover_id = editor_id.with("hovered_rhyme");
+                let hovered = ui.data(|data| data.get_temp::<usize>(hover_id));
                 let mut layouter = |ui: &egui::Ui, text: &str, wrap_width: f32| {
-                    let mut job = if text==analyzed_text { layout_parsed(text,selected.as_ref(),inline_meter,&self.parsed) }
-                        else {layout_poem(text,selected.as_ref(),inline_meter)};
+                    let mut job = if text == analyzed_text {
+                        layout_parsed(text, selected.as_ref(), tab, hovered, &self.parsed, colors)
+                    } else {
+                        // The cached byte ranges refer to the text before this edit.
+                        layout_parsed(text, None, tab, None, &core::parse_lines(text), colors)
+                    };
                     for part in &mut job.sections {
-                        if part.format.font_id.size == 21.0 { part.format.font_id = verse_font(21.0); }
+                        if part.format.font_id.size == 21.0 {
+                            part.format.font_id = verse_font(21.0);
+                        } else if part.format.font_id.size == 17.0 {
+                            part.format.font_id = fonts::verse_detail(17.0);
+                        }
                     }
-                    if text == analyzed_text { if let Some(analysis) = &stress_highlights { highlight_unresolved(&mut job, analysis); } }
-                    if text == analyzed_text { find.highlight(&mut job); }
-                    job.wrap.max_width = if inline_meter { f32::INFINITY } else { wrap_width };
+                    if text == analyzed_text {
+                        if let Some(analysis) = &stress_highlights {
+                            highlight_unresolved(&mut job, analysis, colors);
+                        }
+                        find.highlight(&mut job, colors);
+                    }
+                    // Only an analyzed grid requires one row per verse. Keep the
+                    // temporary editable text visible while the analysis runs.
+                    let grid = self
+                        .meter_analysis
+                        .as_deref()
+                        .filter(|_| text == analyzed_text);
+                    job.wrap.max_width = if inline_meter && grid.is_some() {
+                        f32::INFINITY
+                    } else {
+                        wrap_width
+                    };
                     compact_written_accents(&mut job);
                     if syllables {
-                        let grid = self.meter_analysis.as_deref().filter(|_| text == analyzed_text);
                         meter_grid::layout_syllables(ui, job, grid)
                     } else {
                         hanging::layout(ui, job)
@@ -2612,127 +2400,272 @@ impl PoetApp {
                 let mut clicked_position = None;
                 let mut stress_hit = None;
                 let mut changed = false;
-                let mut edit=None;
+                let mut edit = None;
                 let padding = ui.spacing().button_padding;
-                let gutter = (LINE_NUMBER_GUTTER - padding.x).max(0.0);
+                let show_numbers = !self.focus_mode.active || inline_meter;
+                let gutter = if show_numbers {
+                    (LINE_NUMBER_GUTTER - padding.x).max(0.0)
+                } else {
+                    0.0
+                };
                 let editor_width = (ui.available_width() - gutter - 2.0 * padding.x).max(80.0);
+                // Keep blank space clickable without scrolling a short poem past its last line.
+                let editor_height = ui.available_height().floor();
                 let mut meter_hit = None;
                 let scroll_output = egui::ScrollArea::new([inline_meter, true])
                     .id_salt("poem_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.horizontal_top(|ui| {
-                        ui.add_space(gutter);
-                        let command_start = ctx.output(|output| output.commands.len());
-                        let meter_view = inline_meter.then(|| meter_grid::View::begin(ui, self.meter_symbols));
-                        let output = multiline_input(ui, &mut edits::Buffer{text:&mut self.text,edit:&mut edit})
+                            ui.add_space(gutter);
+                            let command_start = ctx.output(|output| output.commands.len());
+                            let meter_view = inline_meter
+                                .then(|| meter_grid::View::begin(ui, self.meter_symbols));
+                            let output = multiline_input(
+                                ui,
+                                &mut edits::Buffer {
+                                    text: &mut self.text,
+                                    edit: &mut edit,
+                                },
+                            )
                             .id(editor_id)
-                            .font(FontId::proportional(21.0))
-                            .desired_width(if inline_meter { editor_width } else { f32::INFINITY })
-                            .desired_rows(22)
+                            .font(verse_font(21.0))
+                            .desired_width(if inline_meter {
+                                editor_width
+                            } else {
+                                f32::INFINITY
+                            })
+                            .desired_rows(1)
+                            .min_size(egui::vec2(0.0, editor_height))
                             .frame(false)
                             .hint_text("[Куплет 1]\nНачните писать или вставьте заготовку…")
                             .layouter(&mut layouter)
                             .show(ui);
-                        if hide_accents {
-                            ctx.output_mut(|output| {
-                                for command in &mut output.commands[command_start..] {
-                                    if let egui::OutputCommand::CopyText(text) = command {
-                                        *text = stress::clean(text);
+                            ctx.accesskit_node_builder(editor_id, |node| {
+                                node.set_label("Текст стихотворения");
+                            });
+                            let over = output
+                                .response
+                                .hover_pos()
+                                .filter(|_| {
+                                    !output.response.changed()
+                                        && tab != EditorTab::Stress
+                                        && !syllables
+                                })
+                                .and_then(|pos| {
+                                    verse_style::hovered_word(
+                                        &output.galley,
+                                        pos - output.galley_pos,
+                                        &self.parsed,
+                                    )
+                                });
+                            if over != hovered {
+                                ui.data_mut(|data| match over {
+                                    Some(start) => data.insert_temp(hover_id, start),
+                                    None => data.remove::<usize>(hover_id),
+                                });
+                                ctx.request_repaint();
+                            }
+                            if hide_accents {
+                                ctx.output_mut(|output| {
+                                    for command in &mut output.commands[command_start..] {
+                                        if let egui::OutputCommand::CopyText(text) = command {
+                                            *text = stress::clean(text);
+                                        }
+                                    }
+                                });
+                            }
+                            for row in output.galley.rows.iter().filter(|_| !hide_accents) {
+                                if row.visuals.glyph_vertex_range.is_empty() {
+                                    continue;
+                                }
+                                if !ui
+                                    .clip_rect()
+                                    .intersects(row.rect.translate(output.galley_pos.to_vec2()))
+                                {
+                                    continue;
+                                }
+                                for pair in row.glyphs.windows(2) {
+                                    if pair[1].chr == '\u{301}' && stress::is_vowel(pair[0].chr) {
+                                        let vowel = &pair[0];
+                                        let x = output.galley_pos.x
+                                            + vowel.pos.x
+                                            + vowel.advance_width * 0.55;
+                                        let y = output.galley_pos.y + vowel.pos.y
+                                            - vowel.font_ascent
+                                            + 3.0;
+                                        let color = output.galley.job.sections
+                                            [vowel.section_index as usize]
+                                            .format
+                                            .color;
+                                        ui.painter().line_segment(
+                                            [egui::pos2(x - 1.2, y), egui::pos2(x + 1.8, y - 3.0)],
+                                            Stroke::new(1.4_f32, color),
+                                        );
                                     }
                                 }
-                            });
-                        }
-                        for row in output.galley.rows.iter().filter(|_| !hide_accents) {
-                            if row.visuals.glyph_vertex_range.is_empty() { continue; }
-                            if !ui.clip_rect().intersects(row.rect.translate(output.galley_pos.to_vec2())) { continue; }
-                            for pair in row.glyphs.windows(2) {
-                                if pair[1].chr == '\u{301}' && stress::is_vowel(pair[0].chr) {
-                                    let vowel = &pair[0];
-                                    let x = output.galley_pos.x + vowel.pos.x + vowel.advance_width * 0.55;
-                                    let y = output.galley_pos.y + vowel.pos.y - vowel.font_ascent + 3.0;
-                                    let color = output.galley.job.sections[vowel.section_index as usize].format.color;
-                                    ui.painter().line_segment([egui::pos2(x-1.2,y),egui::pos2(x+1.8,y-3.0)], Stroke::new(1.4_f32,color));
+                            }
+                            if self.editor_tab == EditorTab::Stress && !output.response.changed() {
+                                if let Some(analysis) = &self.stress_analysis {
+                                    stress_hit = paint_stresses(
+                                        ui,
+                                        &output.galley,
+                                        output.galley_pos,
+                                        &output.response,
+                                        analysis,
+                                    );
                                 }
                             }
-                        }
-                        if self.editor_tab == EditorTab::Stress && !output.response.changed() {
-                            if let Some(analysis) = &self.stress_analysis {
-                                stress_hit = paint_stresses(ui, &output.galley, output.galley_pos, &output.response, analysis);
-                            }
-                        }
-                        let lines=if self.text==self.stress_text { self.parsed.clone() } else {Arc::new(core::parse_lines(&self.text))};
-                        if let Some(range)=output.cursor_range {
-                            let byte=core::char_to_byte(&self.text,range.primary.ccursor.index);
-                            if let Some(line)=lines.iter().find(|line|line.span.start<=byte && byte<=line.span.end) {
-                                if self.meter_line!=Some(line.index) {self.meter_line=Some(line.index);ctx.request_repaint();}
-                            }
-                        }
-                        let numbers = core::verse_numbers(&self.text, &lines);
-                        // Track the section at the top reading edge, including wrapped lines.
-                        // Include the first line's height: the scroll clip can start
-                        // above the text padding even when its heading is at the top.
-                        let reading_y = ui.clip_rect().top().max(output.galley_pos.y) + 32.0;
-                        let cursor = output.galley.cursor_from_pos(egui::vec2(0.0, reading_y - output.galley_pos.y));
-                        let byte = core::char_to_byte(&self.text, cursor.ccursor.index);
-                        let section = lines.iter()
-                            .take_while(|line| line.span.start <= byte)
-                            .filter(|line| line.section.is_some()).last().map(|line| line.span.start);
-                        if section != self.visible_section {
-                            self.visible_section = section;
-                            ctx.request_repaint();
-                        }
-                        let mut line = 0;
-                        let mut first_row = true;
-                        for row in &output.galley.rows {
-                            if first_row {
-                                if let Some(number) = numbers.get(line).copied().flatten() {
-                                    let number = if self.editor_tab == EditorTab::Meter { line + 1 } else { number };
-                                    let color = if self.editor_tab == EditorTab::Meter && self.meter_line == Some(line) { ACCENT } else { MUTED };
-                                    let label = ui.painter().layout_no_wrap(number.to_string(), FontId::proportional(12.0), color);
-                                    let pos = output.galley_pos + egui::vec2(-16.0 - label.size().x, baseline::row_y(row) - baseline::ascent(&label));
-                                    ui.painter().galley(pos, label, color);
+                            let lines = if self.text == self.stress_text {
+                                self.parsed.clone()
+                            } else {
+                                Arc::new(core::parse_lines(&self.text))
+                            };
+                            if let Some(range) = output.cursor_range {
+                                let byte =
+                                    core::char_to_byte(&self.text, range.primary.ccursor.index);
+                                if let Some(line) = lines
+                                    .iter()
+                                    .find(|line| line.span.start <= byte && byte <= line.span.end)
+                                {
+                                    if self.meter_line != Some(line.index) {
+                                        self.meter_line = Some(line.index);
+                                        ctx.request_repaint();
+                                    }
                                 }
                             }
-                            first_row = row.ends_with_newline;
-                            if row.ends_with_newline { line += 1; }
-                        }
-                        if !output.response.changed() {
-                            if let (Some(view), Some(analysis)) = (meter_view, &self.meter_analysis) {
-                                meter_hit = meter_grid::show(ui,&output.galley,output.galley_pos,&self.text,analysis,&self.meter_overrides,view);
+                            let numbers = core::verse_numbers(&self.text, &lines);
+                            // Track the section at the top reading edge, including wrapped lines.
+                            // Include the first line's height: the scroll clip can start
+                            // above the text padding even when its heading is at the top.
+                            let reading_y = ui.clip_rect().top().max(output.galley_pos.y) + 32.0;
+                            let cursor = output
+                                .galley
+                                .cursor_from_pos(egui::vec2(0.0, reading_y - output.galley_pos.y));
+                            let byte = core::char_to_byte(&self.text, cursor.ccursor.index);
+                            let section = lines
+                                .iter()
+                                .take_while(|line| line.span.start <= byte)
+                                .filter(|line| line.section.is_some())
+                                .last()
+                                .map(|line| line.span.start);
+                            if section != self.visible_section {
+                                self.visible_section = section;
+                                ctx.request_repaint();
                             }
-                        }
-                        if let Some(cursor) = self.requested_scroll.take() {
-                            let mut rect = output.galley.pos_from_ccursor(egui::text::CCursor::new(cursor))
-                                .translate(output.galley_pos.to_vec2());
-                            if inline_meter && !self.meter_symbols {
-                                // Align::TOP also aligns the left edge. Keep the first columns in view.
-                                rect.min.x -= ui.clip_rect().width() * 0.5;
+                            let mut line = 0;
+                            let mut first_row = true;
+                            for row in &output.galley.rows {
+                                if show_numbers && first_row {
+                                    if let Some(number) = numbers.get(line).copied().flatten() {
+                                        let number = if self.editor_tab == EditorTab::Meter {
+                                            line + 1
+                                        } else {
+                                            number
+                                        };
+                                        let color = if self.editor_tab == EditorTab::Meter
+                                            && self.meter_line == Some(line)
+                                        {
+                                            colors.accent
+                                        } else {
+                                            colors.muted
+                                        };
+                                        let label = ui.painter().layout_no_wrap(
+                                            number.to_string(),
+                                            FontId::proportional(12.0),
+                                            color,
+                                        );
+                                        let pos = output.galley_pos
+                                            + egui::vec2(
+                                                -16.0 - label.size().x,
+                                                baseline::row_y(row) - baseline::ascent(&label),
+                                            );
+                                        ui.painter().galley(pos, label, color);
+                                    }
+                                }
+                                first_row = row.ends_with_newline;
+                                if row.ends_with_newline {
+                                    line += 1;
+                                }
                             }
-                            ui.scroll_to_rect(rect, Some(egui::Align::TOP));
-                        }
-                        changed = output.response.changed();
-                        if output.response.clicked() && !output.response.double_clicked() {
-                            if let Some(pos) = output.response.interact_pointer_pos() {
-                                let cursor = output.galley.cursor_from_pos(pos - output.galley_pos);
-                                clicked_position = Some(cursor.ccursor.index);
+                            if !output.response.changed() {
+                                if let (Some(view), Some(analysis)) =
+                                    (meter_view, &self.meter_analysis)
+                                {
+                                    meter_hit = meter_grid::show(
+                                        ui,
+                                        &output.galley,
+                                        output.galley_pos,
+                                        &self.text,
+                                        analysis,
+                                        &self.meter_overrides,
+                                        view,
+                                    );
+                                    if let Some(mut slot) = caption_slot {
+                                        meter_grid::compact_caption(
+                                            &mut slot,
+                                            ui,
+                                            analysis,
+                                            &self.meter_overrides,
+                                            self.meter_line,
+                                        );
+                                    }
+                                }
                             }
-                        }
+                            let reveal_caret = std::mem::take(&mut self.focus_mode.reveal_caret);
+                            if let Some(cursor) = self.requested_scroll.take() {
+                                let mut rect = output
+                                    .galley
+                                    .pos_from_ccursor(egui::text::CCursor::new(cursor))
+                                    .translate(output.galley_pos.to_vec2());
+                                if inline_meter && !self.meter_symbols {
+                                    // Align::TOP also aligns the left edge. Keep the first columns in view.
+                                    rect.min.x -= ui.clip_rect().width() * 0.5;
+                                }
+                                ui.scroll_to_rect(rect, Some(egui::Align::TOP));
+                            } else if reveal_caret {
+                                if let Some(range) = output.cursor_range {
+                                    let rect = output
+                                        .galley
+                                        .pos_from_cursor(&range.primary)
+                                        .translate(output.galley_pos.to_vec2());
+                                    ui.scroll_to_rect(rect.expand(4.0), None);
+                                }
+                            }
+                            changed = output.response.changed();
+                            if output.response.clicked() && !output.response.double_clicked() {
+                                if let Some(pos) = output.response.interact_pointer_pos() {
+                                    let cursor =
+                                        output.galley.cursor_from_pos(pos - output.galley_pos);
+                                    clicked_position = Some(cursor.ccursor.index);
+                                }
+                            }
                         });
                     });
                 if let Some(hit) = meter_hit {
                     self.meter_line = Some(hit.line);
-                    self.requested_cursor = Some(core::byte_to_char(&self.text, hit.byte));
-                    if hit.inspect_stress { self.inspect_meter_syllable(hit.byte, ctx); }
-                    clicked_position = if syllables && !hit.inspect_stress { self.requested_cursor } else { None };
+                    let cursor = core::byte_to_char(&self.text, hit.byte);
+                    if hit.inspect_stress {
+                        // Move the caret before the chooser takes focus, never on its next frame.
+                        focus_poem_cursor(ctx, editor_id, cursor);
+                        self.open_stress_at_byte(ctx, hit.byte, None);
+                    } else {
+                        self.requested_cursor = Some(cursor);
+                    }
+                    clicked_position = if syllables && !hit.inspect_stress {
+                        self.requested_cursor
+                    } else {
+                        None
+                    };
                     ctx.request_repaint();
                 }
                 self.editor_scroll = scroll_output.state.offset.y;
                 if changed || self.document_title != previous_title {
                     let now = Instant::now();
-                    let coalesce = !pasted && self
-                        .last_typing
-                        .is_some_and(|last| now.duration_since(last) < Duration::from_millis(650));
+                    let coalesce = !pasted
+                        && self.last_typing.is_some_and(|last| {
+                            now.duration_since(last) < Duration::from_millis(650)
+                        });
                     if !coalesce {
                         // stress_text still holds the pre-edit text until after_document_edit.
                         self.push_undo(DocumentState {
@@ -2747,28 +2680,32 @@ impl PoetApp {
                     }
                     self.last_typing = if pasted { None } else { Some(now) };
                     let imported = if changed && pasted_accents {
-                        let mut state = egui::TextEdit::load_state(ctx, editor_id).unwrap_or_default();
+                        let mut state =
+                            egui::TextEdit::load_state(ctx, editor_id).unwrap_or_default();
                         let range = state.cursor.char_range();
                         let inserted = paste_bytes.zip(range).and_then(|(bytes, range)| {
                             let end = core::char_to_byte(&self.text, range.primary.index);
                             Some(end.checked_sub(bytes)?..end)
                         });
-                        let imported = stress::import_paste(&self.stress_text, &mut self.text, inserted);
+                        let imported =
+                            stress::import_paste(&self.stress_text, &mut self.text, inserted);
                         if let Some(imported) = &imported {
                             if let Some(mut range) = range {
                                 range.primary.index = imported.cursor_index(range.primary.index);
-                                range.secondary.index = imported.cursor_index(range.secondary.index);
+                                range.secondary.index =
+                                    imported.cursor_index(range.secondary.index);
                                 state.cursor.set_char_range(Some(range));
                                 state.store(ctx, editor_id);
                             }
-                            clicked_position = clicked_position.map(|index| imported.cursor_index(index));
+                            clicked_position =
+                                clicked_position.map(|index| imported.cursor_index(index));
                             ctx.request_repaint();
                         }
                         imported
                     } else {
                         None
                     };
-                    self.after_document_edit("Набор / вставка", imported,edit);
+                    self.after_document_edit("Набор / вставка", imported, edit);
                 }
                 if copy_with_stress {
                     self.copy_stress(ctx);
@@ -2777,97 +2714,37 @@ impl PoetApp {
                     self.last_typing = None;
                     if self.editor_tab == EditorTab::Stress {
                         if let Some((start, _vowel, pos)) = stress_hit {
+                            self.stress_origin = None;
                             self.stress_popup_pos = pos;
                             self.stress_selected = Some(start);
-                        } else { self.stress_selected = None; }
-                    } else { self.select_word(core::char_to_byte(&self.text, character)); }
-                }
-            });
-    }
-
-    fn dictionary_window(&mut self, ctx: &egui::Context) {
-        if !self.show_dictionary {
-            return;
-        }
-        let mut open = true;
-        egui::Window::new("Локальный словарь").open(&mut open).default_width(520.0).collapsible(false).show(ctx, |ui| {
-            if self.lexicon.is_none() && !self.dictionary_loading {
-                ui.label("Rhymes 3 даёт редактору словарь рифм и ударений. Скачайте и установите Rhymes 3, затем нажмите «Найти словарь».");
-                ui.horizontal_wrapped(|ui| {
-                    ui.hyperlink_to("Скачать Rhymes 3 для Windows", RHYMES_DOWNLOAD);
-                    ui.hyperlink_to("Официальный сайт", RHYMES_WEBSITE);
-                });
-                if ui.button("Найти словарь").clicked() {
-                    let preferred = std::path::Path::new(self.dictionary_folder.trim());
-                    if let Some(folder) = storage::find_dictionary_folder(preferred) {
-                        self.dictionary_folder = folder.to_string_lossy().into_owned();
-                        self.load_dictionary(ctx,false);
+                            self.stress_focus = true;
+                        } else {
+                            self.stress_selected = None;
+                        }
                     } else {
-                        self.dictionary_error = Some("Файл rus_rhymes.dic не найден в обычных папках установки.".into());
+                        self.select_word(core::char_to_byte(&self.text, character));
                     }
                 }
-                ui.add_space(8.0);
-                ui.separator();
-            }
-            ui.label("Для подключения вручную выберите папку с файлом rus_rhymes.dic и нажмите «Подключить».");
-            ui.add_space(12.0);
-            ui.add(singleline_input(ui, &mut self.dictionary_folder)
-                .id("dictionary_path".into())
-                .desired_width(f32::INFINITY)
-                .hint_text("Папка с файлом rus_rhymes.dic"));
-            ui.horizontal(|ui| {
-                if ui.button("Выбрать папку…").clicked() {
-                    if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                        self.dictionary_folder = folder.to_string_lossy().into_owned();
-                    }
-                }
-                if ui.add_enabled(!self.dictionary_loading, egui::Button::new("Подключить"))
-                    .on_hover_text("Прочитать словарь заново и обновить кэш").clicked() {
-                    self.load_dictionary(ctx,true);
-                }
             });
-            ui.add_space(12.0);
-            if self.dictionary_loading {
-                ui.horizontal(|ui| { ui.spinner(); ui.label("Подготавливаем словарь…"); });
-            } else if let Some(error) = &self.dictionary_error {
-                ui.colored_label(Color32::LIGHT_RED, error);
-            } else if let Some(lexicon) = &self.lexicon {
-                ui.colored_label(Color32::from_rgb(127, 201, 173), format!("Подключено: {} словоформ", format_count(lexicon.entries.len())));
-                if lexicon.cached {
-                    ui.label(RichText::new("Загружено из кэша. Чтобы перечитать файл, нажмите «Подключить».").small().color(MUTED));
-                }
-                ui.label(RichText::new(&lexicon.source).small().color(MUTED));
-            }
-            ui.add_space(12.0);
-            ui.label(RichText::new("Источник словарных данных: Rhymes / Rifmovnik.ru. Исходные файлы остаются без изменений.").small().color(MUTED));
-            ui.collapsing("Лицензии словаря переносов", |ui| {
-                egui::ScrollArea::vertical().max_height(190.0).show(ui, |ui| {
-                    ui.label(concat!(include_str!("../assets/hyphenation/NOTICE.txt"), "\n",
-                        include_str!("../assets/hyphenation/LICENSE-MIT"), "\n",
-                        include_str!("../assets/hyphenation/LICENSE-fst"), "\n",
-                        include_str!("../assets/hyphenation/LICENSE-bincode"), "\n",
-                        include_str!("../assets/hyphenation/LPPL-1.3c.txt")));
-                });
-            });
-        });
-        self.show_dictionary = open;
     }
 
     fn auxiliary_focused(&self, ctx: &egui::Context) -> bool {
         self.find.focused(ctx)
+            || self.fonts.search_focused(ctx)
             || ctx.memory(|m| {
                 m.has_focus("rhyme_anchor".into()) || m.has_focus("dictionary_path".into())
             })
     }
 
     fn pending_window(&mut self, ctx: &egui::Context) {
+        let colors = colors_for(ctx);
         if self.pending_action.is_none() {
             return;
         }
         let mut decision = 0;
         egui::Modal::new("save_changes".into()).show(ctx,|ui| {
                 ui.heading("Сохранить изменения?");
-                if self.status_is_error {ui.colored_label(Color32::LIGHT_RED,&self.status);}
+                if self.status_is_error {ui.colored_label(colors.error,&self.status);}
                 ui.label("В тексте есть несохранённые изменения.");
                 if matches!(self.pending_action, Some(PendingAction::Restart)) {
                     ui.label("Без сохранения файл не изменится; текущие правки будут перенесены в новую копию редактора.");
@@ -2896,6 +2773,14 @@ impl PoetApp {
 }
 
 impl eframe::App for PoetApp {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        #[cfg(feature = "smoke")]
+        if self.smoke_test {
+            self.smoke_keyboard(input);
+        }
+        self.tab_shortcuts(ctx, input);
+    }
+
     fn persist_egui_memory(&self) -> bool {
         false
     }
@@ -2938,35 +2823,8 @@ impl eframe::App for PoetApp {
         if self.typing_due.is_some_and(|due| Instant::now() >= due) {
             self.flush_typing();
         }
-        if self.pending_action.is_none()
-            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
-        {
-            self.find.show(ctx);
-        }
-        if self.find.open
-            && self.pending_action.is_none()
-            && self.stress_selected.is_none()
-            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            self.find
-                .close(ctx, self.poem_editor_id, &self.text, self.revision);
-        }
+        self.tool_shortcuts(ctx);
         let auxiliary_focused = self.auxiliary_focused(ctx);
-        let open_stress = self.editor_tab == EditorTab::Stress
-            && !auxiliary_focused
-            && self.pending_action.is_none()
-            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
-        if self.editor_tab == EditorTab::Stress
-            && self.stress_selected.is_some()
-            && self.pending_action.is_none()
-            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            self.stress_selected = None;
-            self.stress_focus = false;
-            if let Some(id) = self.poem_editor_id {
-                ctx.memory_mut(|memory| memory.request_focus(id));
-            }
-        }
         if self.stress_due.is_some_and(|due| Instant::now() >= due) {
             self.start_stress(ctx);
         }
@@ -3001,70 +2859,12 @@ impl eframe::App for PoetApp {
             self.decision_frame(ctx);
             return;
         }
-        self.toolbar(ctx);
+        self.workspace(ctx);
         if self.blocked() || self.allow_close {
-            ctx.request_repaint();
             return;
         }
-        egui::TopBottomPanel::bottom("status")
-            .exact_height(34.0)
-            .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.add_space(10.0);
-                    ui.label(RichText::new(&self.status).size(12.0).color(
-                        if self.status_is_error {
-                            Color32::LIGHT_RED
-                        } else {
-                            MUTED
-                        },
-                    ));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add_space(10.0);
-                        let history_status = if self.history_error.is_some() {
-                            "Ошибка истории"
-                        } else if self.history.as_ref().is_some_and(|h| h.pending > 0) {
-                            "Запись истории…"
-                        } else {
-                            "История сохранена"
-                        };
-                        ui.label(RichText::new(history_status).size(12.0).color(
-                            if self.history_error.is_some() {
-                                Color32::LIGHT_RED
-                            } else {
-                                MUTED
-                            },
-                        ))
-                        .on_hover_text(
-                            self.history_error
-                                .as_deref()
-                                .unwrap_or("Локальные ревизии · кнопка «История»"),
-                        );
-                        if self.dictionary_loading {
-                            ui.spinner();
-                        } else if let Some(lexicon) = &self.lexicon {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Rhymes · {} словоформ",
-                                    format_count(lexicon.entries.len())
-                                ))
-                                .size(12.0)
-                                .color(MUTED),
-                            );
-                        }
-                    });
-                });
-            });
-        self.outline(ctx);
-        self.rhyme_panel(ctx);
-        #[cfg(feature = "smoke")]
-        if self.smoke_test && matches!(self.smoke_stage, 22 | 23) {
-            ctx.input_mut(|input| input.events.push(egui::Event::Copy));
-        }
-        self.editor(ctx);
-        if open_stress {
-            self.open_stress_at_cursor(ctx);
-        }
         self.dictionary_window(ctx);
+        self.font_window(ctx);
         self.updates_window(ctx);
         if self.restart_state.is_some() {
             ctx.request_repaint();
@@ -3085,7 +2885,7 @@ impl eframe::App for PoetApp {
             || self.stress_loading
             || self.search_due.is_some()
             || self.autosave_due.is_some()
-            || self.dictionary_loading
+            || self.dictionary_loading.is_some()
             || self.search_loading
         {
             ctx.request_repaint_after(Duration::from_millis(if self.search_due.is_some() {
@@ -3181,39 +2981,22 @@ fn saved_anchor_stress(
         .filter(|vowel| *vowel < core::syllables(anchor))
 }
 
-fn anchor_heading(ui: &mut egui::Ui, manual: bool) -> bool {
-    if !manual {
-        ui.label("Предложенная опора");
-        return false;
-    }
-    let mut reset = false;
-    baseline::controls(ui, true, |ui| {
-        baseline::label(
-            ui,
-            "Опора выбрана вручную",
-            egui::TextStyle::Button.resolve(ui.style()),
-        );
-        reset = ui
-            .button("Авто")
-            .on_hover_text("Забыть ручной выбор для этой строки")
-            .clicked();
-    });
-    reset
-}
-
 fn dictionary_stress_row(
     ui: &mut egui::Ui,
     word: &str,
     known: &[usize],
     selected: Option<usize>,
 ) -> Option<usize> {
+    let colors = palette(ui);
     if known.is_empty() {
         return None;
     }
     let mut choice = None;
     baseline::controls(ui, true, |ui| {
         let font = egui::TextStyle::Button.resolve(ui.style());
-        let label = RichText::new("Ударение из словаря:").small().color(MUTED);
+        let label = RichText::new("Ударение из словаря:")
+            .small()
+            .color(colors.muted);
         baseline::label(ui, label, font.clone());
         for &index in known {
             if stress_option(ui, word, index, selected == Some(index), true, font.clone()).clicked()
@@ -3226,38 +3009,70 @@ fn dictionary_stress_row(
 }
 
 fn rhyme_counts(ui: &mut egui::Ui, visible: usize, exact: usize, total: usize) -> bool {
-    let counts = RichText::new(format!("Вариантов · {visible}    Точных · {exact}"))
-        .size(12.0)
-        .color(MUTED);
+    let colors = palette(ui);
+    let visible_label = format!("Вариантов · {}", format_count(visible));
+    let exact_label = format!("Точных · {}", format_count(exact));
+    let full = format!("{visible_label}    {exact_label}");
+    let fits = |s: &str| {
+        ui.painter()
+            .layout_no_wrap(s.into(), FontId::proportional(12.0), colors.muted)
+            .size()
+            .x
+            <= ui.available_width()
+    };
+    let counts = if fits(&full) {
+        full
+    } else {
+        let compact = format!(
+            "Вариантов {}  Точных {}",
+            format_count(visible),
+            format_count(exact)
+        );
+        if fits(&compact) {
+            compact
+        } else {
+            format!("{visible_label}\n{exact_label}")
+        }
+    };
+    let multiline = counts.contains('\n');
+    let counts = RichText::new(counts).size(12.0).color(colors.muted);
     if visible >= total {
         ui.label(counts);
         return false;
     }
     let mut show_all = false;
     baseline::controls(ui, true, |ui| {
-        baseline::label(ui, counts, egui::TextStyle::Button.resolve(ui.style()));
-        let button =
-            egui::Button::new(format!("Все ({total})")).wrap_mode(egui::TextWrapMode::Extend);
+        if multiline {
+            ui.vertical(|ui| {
+                ui.label(counts);
+            });
+        } else {
+            baseline::label(ui, counts, egui::TextStyle::Button.resolve(ui.style()));
+        }
+        let button = egui::Button::new(format!("Все ({})", format_count(total)))
+            .wrap_mode(egui::TextWrapMode::Extend);
         show_all = ui.add(button).clicked();
     });
     show_all
 }
 
 fn replacement_heading(ui: &mut egui::Ui, word: &str) {
+    let colors = palette(ui);
     ui.horizontal_wrapped(|ui| {
         let font = FontId::proportional(18.0);
         baseline::label(
             ui,
-            RichText::new("ЗАМЕНИТЬ").size(12.0).color(MUTED),
+            RichText::new("ЗАМЕНИТЬ").size(12.0).color(colors.muted),
             font.clone(),
         );
-        let word = egui::WidgetText::from(RichText::new(word).font(font).color(ACCENT).strong())
-            .into_galley(
-                ui,
-                Some(egui::TextWrapMode::Wrap),
-                ui.available_width(),
-                egui::TextStyle::Body,
-            );
+        let word =
+            egui::WidgetText::from(RichText::new(word).font(font).color(colors.accent).strong())
+                .into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Wrap),
+                    ui.available_width(),
+                    egui::TextStyle::Body,
+                );
         ui.label(word);
     });
 }
@@ -3269,15 +3084,16 @@ fn manual_stress_row(
     word: &str,
     selected: Option<usize>,
 ) -> (egui::Response, Option<usize>) {
+    let colors = palette(ui);
     ui.horizontal_wrapped(|ui| {
         baseline::label(
             ui,
             RichText::new("Вручную: нажмите на гласную")
                 .small()
-                .color(MUTED),
+                .color(colors.muted),
             FontId::proportional(MANUAL_STRESS_SIZE),
         );
-        manual_stress_word(ui, word, selected)
+        manual_stress_word(ui, word, selected, false, None)
     })
     .inner
 }
@@ -3287,35 +3103,58 @@ fn manual_stress_word(
     ui: &mut egui::Ui,
     word: &str,
     selected: Option<usize>,
+    request_focus: bool,
+    initial_vowel: Option<usize>,
 ) -> (egui::Response, Option<usize>) {
+    let colors = palette(ui);
     let clean = stress::clean(word);
-    let galley = egui::WidgetText::from(RichText::new(clean).size(MANUAL_STRESS_SIZE).color(INK))
-        .into_galley(
-            ui,
-            Some(egui::TextWrapMode::Wrap),
-            ui.available_width(),
-            egui::TextStyle::Body,
-        );
-    let (rect, response) = ui.allocate_exact_size(galley.size(), egui::Sense::click());
-    ui.painter().galley(rect.min, galley.clone(), INK);
+    let galley = egui::WidgetText::from(
+        RichText::new(clean)
+            .size(MANUAL_STRESS_SIZE)
+            .color(colors.ink),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Wrap),
+        ui.available_width(),
+        egui::TextStyle::Body,
+    );
+    let (rect, mut response) = ui.allocate_exact_size(galley.size(), egui::Sense::click());
+    let current = stress_keys::vowel_focus(
+        ui,
+        &mut response,
+        word,
+        initial_vowel.or(selected),
+        request_focus,
+    );
+    let focused = current.filter(|_| response.has_focus());
+    ui.painter().galley(rect.min, galley.clone(), colors.ink);
     let pointer = response.hover_pos();
     let click = response
         .interact_pointer_pos()
         .filter(|_| response.clicked_by(egui::PointerButton::Primary));
     let mut vowel = 0;
-    let mut choice = None;
+    let mut choice = current.filter(|_| response.clicked() && click.is_none());
     for row in &galley.rows {
         for glyph in &row.glyphs {
             if !stress::is_vowel(glyph.chr) {
                 continue;
             }
             let bounds = glyph.logical_rect().translate(rect.min.to_vec2());
+            if focused == Some(vowel) {
+                ui.painter().rect_stroke(
+                    bounds.expand(1.0),
+                    2.0,
+                    Stroke::new(1.5_f32, colors.accent),
+                    egui::StrokeKind::Outside,
+                );
+            }
             if selected == Some(vowel) {
                 let x = bounds.center().x;
                 let y = rect.top() + row.rect.top();
                 ui.painter().line_segment(
                     [egui::pos2(x - 1.0, y + 5.0), egui::pos2(x + 2.0, y + 1.0)],
-                    Stroke::new(1.5_f32, ACCENT),
+                    Stroke::new(1.5_f32, colors.accent),
                 );
             }
             if pointer.is_some_and(|point| bounds.contains(point)) {
@@ -3326,7 +3165,7 @@ fn manual_stress_word(
                         egui::pos2(bounds.left(), underline),
                         egui::pos2(bounds.right(), underline),
                     ],
-                    Stroke::new(2.0_f32, ACCENT),
+                    Stroke::new(2.0_f32, colors.accent),
                 );
             }
             if click.is_some_and(|point| bounds.contains(point)) {
@@ -3346,6 +3185,7 @@ fn rhyme_button(
     compact: bool,
     selected: bool,
 ) -> egui::Response {
+    let colors = palette(ui);
     let available = (ui.available_width() - 2.0 * ui.spacing().button_padding.x).max(1.0);
     let size = if compact { 15. } else { 17. };
     let galley = ui.fonts(|f| {
@@ -3353,10 +3193,10 @@ fn rhyme_button(
             candidate.word.clone(),
             FontId::proportional(size),
             match core::Quality::of(candidate.score) {
-                core::Quality::Exact => ACCENT,
-                core::Quality::Rich => INK,
-                core::Quality::Medium => Color32::from_rgb(191, 193, 204),
-                core::Quality::Rough => MUTED,
+                core::Quality::Exact => colors.accent,
+                core::Quality::Rich => colors.ink,
+                core::Quality::Medium => colors.rhyme_medium,
+                core::Quality::Rough => colors.muted,
             },
             available,
         )
@@ -3386,7 +3226,7 @@ fn rhyme_button(
                 let y = origin.y + row.rect.top() + 5.;
                 ui.painter().line_segment(
                     [egui::pos2(x - 1., y), egui::pos2(x + 2., y - 3.)],
-                    Stroke::new(1.4_f32, ACCENT),
+                    Stroke::new(1.4_f32, colors.accent),
                 );
             }
         }
@@ -3456,7 +3296,8 @@ fn paint_stresses(
     response: &egui::Response,
     analysis: &stress::Analysis,
 ) -> Option<(usize, Option<usize>, egui::Pos2)> {
-    let manual = Color32::from_rgb(113, 216, 199);
+    let colors = palette(ui);
+    let manual = colors.manual;
     let pointer = ui
         .ctx()
         .input(|input| input.pointer.hover_pos())
@@ -3502,7 +3343,7 @@ fn paint_stresses(
                     let color = if token.source == stress::Source::Manual {
                         manual
                     } else {
-                        ACCENT
+                        colors.accent
                     };
                     ui.painter().line_segment(
                         [egui::pos2(x - 1.0, y + 6.0), egui::pos2(x + 2.0, y + 2.0)],
@@ -3542,33 +3383,13 @@ fn paint_stresses(
     hit
 }
 
-fn save_date(stamp: SystemTime) -> Option<String> {
-    let nanos = match stamp.duration_since(SystemTime::UNIX_EPOCH) {
-        Ok(d) => d.as_nanos() as i128,
-        Err(e) => -(e.duration().as_nanos() as i128),
-    };
-    let utc = time::OffsetDateTime::from_unix_timestamp_nanos(nanos).ok()?;
-    let local = time::UtcOffset::local_offset_at(utc)
-        .ok()
-        .and_then(|offset| utc.checked_to_offset(offset));
-    let date = local.unwrap_or(utc);
-    let zone = if local.is_some() { "" } else { " UTC" };
-    Some(format!(
-        "{:02}.{:02}.{:04}, {:02}:{:02}{zone}",
-        date.day(),
-        u8::from(date.month()),
-        date.year(),
-        date.hour(),
-        date.minute()
-    ))
-}
-
 fn toolbar_title(
     ui: &mut egui::Ui,
     title: RichText,
     path: Option<&std::path::Path>,
     caption_height: f32,
 ) {
+    let colors = palette(ui);
     let label = egui::Label::new(title).truncate();
     let Some(path) = path else {
         ui.add(label);
@@ -3586,7 +3407,7 @@ fn toolbar_title(
         &response,
         pos,
         galley,
-        ACCENT,
+        colors.ink,
         Stroke::NONE,
     );
     // Anchor the tooltip below both lines without extending the filename's hit area.
@@ -3604,6 +3425,7 @@ fn recent_files_popup(
     anchor: egui::Rect,
     paths: &[PathBuf],
 ) -> egui::InnerResponse<Option<PathBuf>> {
+    let colors = colors_for(ctx);
     egui::Area::new(id)
         .kind(egui::UiKind::Popup)
         .order(egui::Order::Foreground)
@@ -3654,7 +3476,7 @@ fn recent_files_popup(
                             ui.allocate_exact_size(row_size(&galley), egui::Sense::hover());
                         let pos =
                             rect.right_top() + egui::vec2(-padding.x - galley.size().x, padding.y);
-                        ui.painter().galley(pos, galley, MUTED);
+                        ui.painter().galley(pos, galley, colors.muted);
                     }
                     let mut chosen = None;
                     for (index, (path, name, galley)) in rows.into_iter().enumerate() {
@@ -3679,7 +3501,7 @@ fn recent_files_popup(
                         }
                         let pos =
                             rect.right_top() + egui::vec2(-padding.x - galley.size().x, padding.y);
-                        ui.painter().galley(pos, galley, INK);
+                        ui.painter().galley(pos, galley, colors.ink);
                         if row
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_text(path.display().to_string())
@@ -3694,19 +3516,27 @@ fn recent_files_popup(
         })
 }
 
+fn selection_marker(ui: &egui::Ui, row: egui::Rect) {
+    let rect = egui::Rect::from_min_max(
+        row.left_top() + egui::vec2(1.0, 5.0),
+        row.left_bottom() + egui::vec2(4.0, -5.0),
+    );
+    ui.painter().rect_filled(rect, 1.0, palette(ui).accent);
+}
+
 fn outline_link(ui: &mut egui::Ui, title: &str, active: bool, line: usize) -> egui::Response {
+    let colors = palette(ui);
     let response = ui
         .scope(|ui| {
             let visuals = ui.visuals_mut();
             visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
             visuals.widgets.inactive.bg_stroke = Stroke::NONE;
-            visuals.widgets.hovered.weak_bg_fill = SURFACE;
-            visuals.widgets.hovered.bg_stroke =
-                Stroke::new(1.0_f32, Color32::from_rgb(113, 140, 171));
-            visuals.widgets.active.weak_bg_fill = Color32::from_rgb(58, 77, 100);
-            visuals.selection.bg_fill = Color32::from_rgb(64, 53, 40);
+            visuals.widgets.hovered.weak_bg_fill = colors.surface;
+            visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, colors.outline_hover);
+            visuals.widgets.active.weak_bg_fill = colors.outline_pressed;
+            visuals.selection.bg_fill = colors.outline_selected;
             visuals.selection.stroke = Stroke::NONE;
-            let text = RichText::new(title).color(if active { ACCENT } else { INK });
+            let text = RichText::new(title).color(if active { colors.accent } else { colors.ink });
             let text = if active { text.strong() } else { text };
             ui.add_sized(
                 [ui.available_width(), baseline::button_height(ui)],
@@ -3725,17 +3555,13 @@ fn outline_link(ui: &mut egui::Ui, title: &str, active: bool, line: usize) -> eg
         )
     });
     if active {
-        let rect = egui::Rect::from_min_max(
-            response.rect.left_top() + egui::vec2(1.0, 5.0),
-            response.rect.left_bottom() + egui::vec2(4.0, -5.0),
-        );
-        ui.painter().rect_filled(rect, 1.0, ACCENT);
+        selection_marker(ui, response.rect);
     }
     if response.has_focus() {
         ui.painter().rect_stroke(
             response.rect.shrink(1.0),
             4.0,
-            Stroke::new(2.0_f32, ACCENT),
+            Stroke::new(2.0_f32, colors.accent),
             egui::StrokeKind::Inside,
         );
     }
@@ -3779,72 +3605,19 @@ fn compact_written_accents(job: &mut egui::text::LayoutJob) {
     }
 }
 
+#[cfg(test)]
 fn configure_style(ctx: &egui::Context) {
-    ctx.set_theme(egui::Theme::Dark);
-    let mut fonts = egui::FontDefinitions::default();
-    if let Ok(bytes) = std::fs::read("C:/Windows/Fonts/segoeui.ttf") {
-        fonts
-            .font_data
-            .insert("segoe".into(), egui::FontData::from_owned(bytes).into());
-        fonts
-            .families
-            .entry(egui::FontFamily::Proportional)
-            .or_default()
-            .insert(0, "segoe".into());
-    }
-    let mut verse = fonts.families[&egui::FontFamily::Proportional].clone();
-    if let Ok(bytes) = std::fs::read("C:/Windows/Fonts/georgia.ttf") {
-        fonts
-            .font_data
-            .insert("georgia".into(), egui::FontData::from_owned(bytes).into());
-        verse.insert(0, "georgia".into());
-    }
-    fonts
-        .families
-        .insert(egui::FontFamily::Name("verse".into()), verse);
-    ctx.set_fonts(fonts);
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = PANEL;
-    visuals.window_fill = PANEL;
-    visuals.extreme_bg_color = CANVAS;
-    visuals.faint_bg_color = SURFACE;
-    visuals.override_text_color = Some(INK);
-    visuals.selection.bg_fill = Color32::from_rgb(69, 60, 49);
-    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
-    visuals.window_stroke = Stroke::new(1.0_f32, RULE);
-    visuals.window_corner_radius = 10.into();
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, RULE);
-    for (widget, fill) in [
-        (&mut visuals.widgets.inactive, SURFACE),
-        (&mut visuals.widgets.hovered, Color32::from_rgb(53, 66, 67)),
-        (&mut visuals.widgets.active, Color32::from_rgb(61, 76, 77)),
-        (&mut visuals.widgets.open, Color32::from_rgb(54, 67, 68)),
-    ] {
-        widget.bg_fill = fill;
-        widget.weak_bg_fill = fill;
-        widget.bg_stroke = Stroke::new(1.0_f32, RULE);
-        widget.corner_radius = 6.into();
-        widget.expansion = 0.0;
-    }
-    ctx.set_visuals_of(egui::Theme::Dark, visuals);
-    ctx.style_mut_of(egui::Theme::Dark, |style| {
-        style
-            .text_styles
-            .insert(egui::TextStyle::Small, FontId::proportional(13.0));
-        style.spacing.item_spacing = egui::vec2(8.0, 7.0);
-        style.spacing.button_padding = egui::vec2(12.0, 7.0);
-        style
-            .text_styles
-            .insert(egui::TextStyle::Body, FontId::proportional(15.0));
-        style
-            .text_styles
-            .insert(egui::TextStyle::Button, FontId::proportional(14.0));
-    });
+    theme::configure(ctx);
+    fonts::Settings::new(ctx, Default::default());
 }
 
 // Split existing text formats so unresolved words are marked even at line endings.
 // Token/section ranges stay in original UTF-8 coordinates and are traversed in order.
-fn highlight_unresolved(job: &mut egui::text::LayoutJob, analysis: &stress::Analysis) {
+fn highlight_unresolved(
+    job: &mut egui::text::LayoutJob,
+    analysis: &stress::Analysis,
+    colors: &Palette,
+) {
     let unresolved: Vec<_> = analysis
         .tokens
         .iter()
@@ -3877,9 +3650,9 @@ fn highlight_unresolved(job: &mut egui::text::LayoutJob, analysis: &stress::Anal
             let mut fragment = section.clone();
             fragment.byte_range = at..end;
             if marked {
-                fragment.format.color = Color32::from_rgb(250, 166, 151);
-                fragment.format.background = Color32::from_rgb(61, 38, 43);
-                fragment.format.underline = Stroke::new(1.0_f32, Color32::from_rgb(196, 111, 103));
+                fragment.format.color = colors.unresolved;
+                fragment.format.background = colors.unresolved_fill;
+                fragment.format.underline = Stroke::new(1.0_f32, colors.unresolved_line);
             }
             job.sections.push(fragment);
             at = end;
@@ -3887,19 +3660,34 @@ fn highlight_unresolved(job: &mut egui::text::LayoutJob, analysis: &stress::Anal
     }
 }
 
+#[cfg(test)]
 fn layout_poem(
     text: &str,
     selected: Option<&Range<usize>>,
     inline_meter: bool,
 ) -> egui::text::LayoutJob {
-    layout_parsed(text, selected, inline_meter, &core::parse_lines(text))
+    let tab = if inline_meter {
+        EditorTab::Meter
+    } else {
+        EditorTab::Format
+    };
+    layout_parsed(
+        text,
+        selected,
+        tab,
+        None,
+        &core::parse_lines(text),
+        &theme::DARK,
+    )
 }
 
 fn layout_parsed(
     text: &str,
     selected: Option<&Range<usize>>,
-    inline_meter: bool,
+    tab: EditorTab,
+    hovered: Option<usize>,
     lines: &[core::LineInfo],
+    colors: &Palette,
 ) -> egui::text::LayoutJob {
     let mut highlights = Vec::new();
     for line in lines {
@@ -3911,7 +3699,7 @@ fn layout_parsed(
     }
     let normal = TextFormat {
         font_id: FontId::proportional(21.0),
-        color: INK,
+        color: colors.ink,
         line_height: Some(32.0),
         ..Default::default()
     };
@@ -3924,20 +3712,22 @@ fn layout_parsed(
         job.append(&text[at..span.start], 0.0, normal.clone());
         let mut format = normal.clone();
         if header {
-            format.color = Color32::from_rgb(131, 185, 185);
+            format.color = colors.section;
             format.font_id = FontId::proportional(17.0);
         } else {
-            format.color = ACCENT;
-            format.underline = Stroke::new(1.0_f32, Color32::from_rgb(111, 91, 63));
-            if selected == Some(&span) {
-                format.background = Color32::from_rgb(69, 57, 42);
-            }
+            verse_style::ending(
+                &mut format,
+                tab,
+                selected == Some(&span),
+                hovered == Some(span.start),
+                colors,
+            );
         }
         job.append(&text[span.clone()], 0.0, format);
         at = span.end;
     }
     job.append(&text[at..], 0.0, normal);
-    if inline_meter {
+    if tab == EditorTab::Meter {
         let mut i = 0;
         for part in std::mem::take(&mut job.sections) {
             let mut start = part.byte_range.start;
@@ -3958,26 +3748,6 @@ fn layout_parsed(
         }
     }
     job
-}
-
-// Gregorian calendar conversion; dates in history are explicitly displayed in UTC.
-fn revision_date(seconds: u64) -> String {
-    let days = (seconds / 86400) as i64 + 719468;
-    let era = days / 146097;
-    let doe = days - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let mut year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = mp + if mp < 10 { 3 } else { -9 };
-    year += i64::from(month <= 2);
-    format!(
-        "{day:02}.{month:02}.{year} {:02}:{:02}:{:02} UTC",
-        seconds / 3600 % 24,
-        seconds / 60 % 60,
-        seconds % 60
-    )
 }
 
 fn format_count(value: usize) -> String {
@@ -4033,7 +3803,7 @@ mod navigation_tests {
         let mut time = 0.0;
         for (name, truncated) in [
             ("Первая версия.txt", false),
-            ("Очень длинное имя новой версии песни.md", true),
+            ("Очень длинное имя новой версии песни с куплетами, припевом и последними правками.md", true),
         ] {
             let path = dir.path().join(name);
             assert!(app.save_to(path.clone()));
@@ -4059,15 +3829,13 @@ mod navigation_tests {
                 .shapes
                 .iter()
                 .filter_map(|shape| match &shape.shape {
-                    egui::Shape::Text(t) if t.galley.job.sections[0].format.color == ACCENT => {
-                        Some(t)
-                    }
+                    egui::Shape::Text(t) if t.galley.text() == name => Some(t),
                     _ => None,
                 })
                 .collect();
             assert_eq!(titles.len(), 1);
             let title = titles[0];
-            assert_eq!(title.galley.text(), name);
+            assert_eq!(title.galley.job.sections[0].format.color, theme::DARK.ink);
             assert_eq!(title.galley.elided, truncated);
             let caption = output
                 .shapes
@@ -4254,7 +4022,7 @@ mod navigation_tests {
                                 fonts.layout_no_wrap(
                                     "выходит".into(),
                                     FontId::proportional(20.0),
-                                    INK,
+                                    theme::DARK.ink,
                                 )
                             });
                             target = galley.rows[0].glyphs[character].logical_rect().center()
@@ -4286,7 +4054,7 @@ mod navigation_tests {
         let text = "[Куплет]\nЗамок и Фыжобряк\nЁлочка дом\n";
         let analysis = stress::analyze(text, &[], None);
         let mut job = layout_poem(text, None, false);
-        highlight_unresolved(&mut job, &analysis);
+        highlight_unresolved(&mut job, &analysis, &theme::DARK);
         assert_eq!(job.text, text);
         let rebuilt: String = job
             .sections

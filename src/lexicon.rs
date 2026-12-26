@@ -100,6 +100,9 @@ pub struct Group {
 pub struct Lexicon {
     pub entries: Words,
     pub source: String,
+    pub clauses: usize,
+    pub shared_lists: usize,
+    pub cache_warning: Option<String>,
     pub cached: bool,
     pub pronunciation: crate::phonetics::Exceptions,
     word_index: Vec<usize>,
@@ -138,7 +141,7 @@ impl Lexicon {
                 .unwrap_or(PARTS_OF_SPEECH.len());
             words.push("", &entry.word, entry.stress, part, 0).unwrap();
         }
-        Self::index(words, source, Default::default())
+        Self::index(words, source, 0, 0, Default::default())
     }
 
     pub fn parts_of_speech(&self) -> Vec<String> {
@@ -152,7 +155,13 @@ impl Lexicon {
         parts
     }
 
-    fn index(entries: Words, source: String, pronunciation: crate::phonetics::Exceptions) -> Self {
+    fn index(
+        entries: Words,
+        source: String,
+        clauses: usize,
+        shared_lists: usize,
+        pronunciation: crate::phonetics::Exceptions,
+    ) -> Self {
         let mut word_index: Vec<usize> = (0..entries.len()).collect();
         word_index.sort_by_cached_key(|index| entries.at(*index).word.to_lowercase());
         let mut groups = HashMap::<_, Vec<usize>>::new();
@@ -180,6 +189,9 @@ impl Lexicon {
         Self {
             entries,
             source,
+            clauses,
+            shared_lists,
+            cache_warning: None,
             cached: false,
             pronunciation,
             word_index,
@@ -266,8 +278,13 @@ impl Lexicon {
             return Err("В словаре не найдено поддерживаемых словоформ".into());
         }
         drop((prefix_data, clause_blocks, prefixes, bytes));
-        let source = description(&path, entries.len(), clauses, shared_lists);
-        let mut lexicon = Self::index(entries, source, pronunciation);
+        let mut lexicon = Self::index(
+            entries,
+            path.display().to_string(),
+            clauses,
+            shared_lists,
+            pronunciation,
+        );
         if let Some((file, key)) = cache.zip(stamp) {
             // Never label a snapshot with the identity of a changing source.
             if fs::metadata(&path)
@@ -276,18 +293,12 @@ impl Lexicon {
                 == Some(key)
             {
                 if let Err(error) = cache::save(file, &key, &lexicon, clauses, shared_lists) {
-                    lexicon
-                        .source
-                        .push_str(&format!(" · Не удалось сохранить кэш: {error}"));
+                    lexicon.cache_warning = Some(format!("Не удалось сохранить кэш: {error}"));
                 }
             }
         }
         Ok(lexicon)
     }
-}
-
-fn description(path: &Path, count: usize, clauses: usize, shared: usize) -> String {
-    format!("Rhymes 3 · прочитано {count} словоформ, {clauses} клаузул и {shared} общих списков. Источник: {}",path.display())
 }
 
 fn u16_at(data: &[u8], pos: usize) -> Result<u16, String> {
@@ -648,7 +659,7 @@ mod tests {
         ] {
             words.push("", word, syllables(word) - 1, 0, freq).unwrap();
         }
-        let lex = Lexicon::index(words, String::new(), Default::default());
+        let lex = Lexicon::index(words, String::new(), 0, 0, Default::default());
         let result = search_rhymes(&lex, "вода́", &SearchFilter::default(), usize::MAX);
         let order: Vec<_> = result
             .iter()
@@ -811,7 +822,10 @@ mod tests {
         fs::write(&blocked, b"file").unwrap();
         let lex = Lexicon::load_cached(dir, Some(&blocked.join("cache")), false).unwrap();
         assert_eq!(lex.stresses("зеркало"), [0]);
-        assert!(lex.source.contains("Не удалось сохранить кэш"));
+        assert!(lex
+            .cache_warning
+            .unwrap()
+            .contains("Не удалось сохранить кэш"));
     }
 
     #[test]
@@ -845,7 +859,8 @@ mod tests {
         let mut exit_stresses = lexicon.stresses("выходит");
         exit_stresses.sort_unstable();
         assert_eq!(exit_stresses, vec![0, 1]);
-        assert!(lexicon.source.contains("168634 общих списков"));
+        assert_eq!(lexicon.shared_lists, 168_634);
+        assert_eq!(lexicon.clauses, 303_190);
         assert_eq!(lexicon.entries.len(), 3_139_098);
         for (word, stress, pos) in [
             ("спеша", 1, "деепричастие"),

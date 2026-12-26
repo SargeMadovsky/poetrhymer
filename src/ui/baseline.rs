@@ -90,8 +90,8 @@ pub(crate) fn controls(ui: &mut Ui, wrap: bool, add: impl FnOnce(&mut Ui)) {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        anchor_heading, configure_style, dictionary_stress_row, manual_stress_row,
-        replacement_heading, EditorTab, PoetApp,
+        configure_style, dictionary_stress_row, manual_stress_row, replacement_heading, EditorTab,
+        PoetApp,
     };
     use super::*;
 
@@ -164,10 +164,16 @@ mod tests {
                     ui.set_width(303.0);
                     replacement_heading(ui, "фуража");
                     manual_stress_row(ui, "спеша", Some(1));
-                    anchor_heading(ui, true);
+                    let mut app = PoetApp::new(ui.ctx(), None);
+                    app.replace_document("Над полями\nВместе с нами".into(), None);
+                    app.select_word(app.text.find("полями").unwrap());
+                    app.anchor = "днями".into();
+                    app.anchor_line = None;
+                    app.remember_anchor();
+                    app.anchor_controls(ui);
                     dictionary_stress_row(ui, "замок", &[0, 1], Some(0));
                     controls(ui, false, |ui| {
-                        let _ = ui.checkbox(&mut true, "Слогов в слове");
+                        let _ = super::super::panel_checkbox(ui, &mut true, "Слогов в слове");
                         ui.add(egui::DragValue::new(&mut 3));
                     });
                 });
@@ -183,7 +189,8 @@ mod tests {
                 ("Подсветить все", "Назад"),
                 ("ЗАМЕНИТЬ", "фуража"),
                 ("Вручную: нажмите на гласную", "спеша"),
-                ("Опора выбрана вручную", "Авто"),
+                ("Рифма к слову", "Авто"),
+                ("днями", "Авто"),
                 ("Ударение из словаря:", "замок"),
                 ("Слогов в слове", "3"),
             ] {
@@ -233,21 +240,34 @@ mod tests {
 
     #[test]
     fn meter_popup_restores_control_padding() {
+        for (width, button) in [(980., "Настройки"), (1320., "Настройки размера")]
+        {
+            check_meter_popup(width, button);
+        }
+    }
+
+    fn check_meter_popup(width: f32, button: &str) {
         let ctx = egui::Context::default();
         let mut app = PoetApp::new(&ctx, None);
         app.editor_tab = EditorTab::Meter;
+        app.panels.pin_outline = true;
+        app.panels.pin_rhymes = true;
         let stress = crate::stress::analyze(&app.text, &[], None);
         app.meter_analysis = Some(crate::meter::analyze(&app.text, &stress).into());
         let mut frame = |events| {
             ctx.run(
                 egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 760.),
+                    )),
                     events,
                     ..Default::default()
                 },
-                |ctx| app.editor(ctx),
+                |ctx| app.workspace(ctx),
             )
         };
-        let pos = text_rect(&frame(vec![]), "Настройки размера").center();
+        let pos = text_rect(&frame(vec![]), button).center();
         for pressed in [true, false] {
             frame(vec![
                 egui::Event::PointerMoved(pos),
@@ -272,8 +292,8 @@ mod tests {
                 super::super::rhyme_counts(ui, 1819, 25, 17825);
                 assert!(ui.min_rect().width() <= width + 0.5);
             });
-            let counts = painted_y(&output, "Вариантов · 1819    Точных · 25");
-            let button = painted_y(&output, "Все (17825)");
+            let counts = painted_y(&output, "Вариантов · 1 819    Точных · 25");
+            let button = painted_y(&output, "Все (17 825)");
             if width == 303.0 {
                 assert!((counts - button).abs() < 0.5);
             }
@@ -281,7 +301,7 @@ mod tests {
                 .shapes
                 .iter()
                 .find_map(|s| match &s.shape {
-                    egui::Shape::Text(t) if t.galley.text() == "Все (17825)" => Some(t),
+                    egui::Shape::Text(t) if t.galley.text() == "Все (17 825)" => Some(t),
                     _ => None,
                 })
                 .unwrap();

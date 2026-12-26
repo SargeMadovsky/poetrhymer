@@ -1,6 +1,343 @@
 //! End-to-end fixtures. Only built with --features smoke.
 use super::*;
+
+const METER_VERSE: &str = "[Куплет 1]\nМой дя́дя са́мых че́стных пра́вил,\nКогда́ не в шу́тку занемо́г,\nОн уважа́ть себя́ заста́вил\nИ лу́чше вы́думать не мог.\n[Припев]\nМа́ма ма́ма ма́ма ма́ма\n";
+const FOCUS_VERSE: &str = "[Куплет 1]\nЗа окном дрожит вода.\nТы спросил меня однажды, сколько капель нужно, чтобы разбудить весь город.\nЯ считала до рассвета.\nА потом сбилась со счёта.\n\n[Припев]\nСлышишь?\nТише, тише.\nДождь идёт по нашей крыше.\n";
+const STRESS_VERSE: &str = "[Куплет 1]\nПо́здний ве́чер. Го́род спит.\nТо́лько ветер ше́лестит.\nПод окно́м шумя́т кашта́ны,\nИ вдали́ река́ блести́т.\n\n[Припев]\nСлы́шишь ка́пли по стеклу́?\nЯ совсе́м не сплю.\n";
+const FIND_VERSE: &str = "[Куплет 1]\nЗа ветром гналась листва,\nЗа ветром спешили слова.\n";
+
+#[derive(Clone, Copy, PartialEq)]
+enum FindWindow {
+    Dictionary,
+    History,
+}
+
+fn find_window() -> Option<FindWindow> {
+    std::env::args().find_map(|arg| match arg.as_str() {
+        "--smoke-find-dictionary" => Some(FindWindow::Dictionary),
+        "--smoke-find-history" => Some(FindWindow::History),
+        _ => None,
+    })
+}
+
+fn quiet_fixture() -> Option<(EditorTab, &'static str, bool)> {
+    std::env::args().find_map(|arg| match arg.as_str() {
+        "--smoke-focus" => Some((EditorTab::Format, FOCUS_VERSE, true)),
+        "--smoke-focus-stress" => Some((EditorTab::Stress, STRESS_VERSE, true)),
+        "--smoke-focus-meter" => Some((EditorTab::Meter, METER_VERSE, true)),
+        "--smoke-stress-clean" | "--smoke-stress-help" => {
+            Some((EditorTab::Stress, STRESS_VERSE, false))
+        }
+        _ => None,
+    })
+}
+
+#[derive(Clone, Copy)]
+enum Columns {
+    Tab(EditorTab),
+    Wide,
+    PinnedMenu,
+    NoExact,
+    ManualAnchor,
+}
+
+impl Columns {
+    fn tab(self) -> EditorTab {
+        match self {
+            Self::Tab(tab) => tab,
+            _ => EditorTab::Format,
+        }
+    }
+}
+
+fn columns_fixture() -> Option<Columns> {
+    std::env::args().find_map(|arg| match arg.as_str() {
+        "--smoke-columns-stress" => Some(Columns::Tab(EditorTab::Stress)),
+        "--smoke-columns-meter" => Some(Columns::Tab(EditorTab::Meter)),
+        "--smoke-columns-wide" => Some(Columns::Wide),
+        "--smoke-menu-pinned" => Some(Columns::PinnedMenu),
+        "--smoke-rhymes-no-exact" => Some(Columns::NoExact),
+        "--smoke-rhymes-manual" => Some(Columns::ManualAnchor),
+        _ => None,
+    })
+}
+
+fn panel_width(ctx: &egui::Context, name: &str, width: f32) {
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 1.0));
+    ctx.data_mut(|data| {
+        data.insert_persisted(
+            egui::Id::new(name),
+            egui::containers::panel::PanelState { rect },
+        );
+    });
+}
+
+// Inspect the painted label, including its clip, before requesting the GPU frame.
+fn visible_label(
+    ctx: &egui::Context,
+    layer: egui::LayerId,
+    label: &str,
+) -> Result<egui::Rect, String> {
+    ctx.graphics(|layers| {
+        layers.get(layer)?.all_entries().find_map(|entry| {
+            let egui::Shape::Text(text) = &entry.shape else {
+                return None;
+            };
+            let rect = text.galley.rect.translate(text.pos.to_vec2());
+            (text.galley.text() == label && entry.clip_rect.expand(1.0).contains_rect(rect))
+                .then_some(rect)
+        })
+    })
+    .ok_or_else(|| format!("missing or clipped label: {label}"))
+}
+
+// Rows at the vertical scroll boundary can be partially visible by design.
+// Catch horizontal overflow in the actual painted layers, including popups.
+fn check_text_edges(ctx: &egui::Context) -> Result<(), String> {
+    let ids = ctx.memory(|m| m.layer_ids().collect::<Vec<_>>());
+    let screen = ctx.screen_rect();
+    ctx.graphics(|layers| {
+        for id in ids {
+            let Some(layer) = layers.get(id) else {
+                continue;
+            };
+            for entry in layer.all_entries() {
+                let egui::Shape::Text(t) = &entry.shape else {
+                    continue;
+                };
+                let clip = entry.clip_rect.intersect(screen).expand(1.);
+                let bounds = t.galley.rect.translate(t.pos.to_vec2());
+                let ink = t.galley.mesh_bounds.translate(t.pos.to_vec2());
+                if clip.intersects(bounds)
+                    && (t.galley.elided
+                        || bounds.right().min(ink.right()) > clip.right()
+                        || bounds.left().max(ink.left()) < clip.left())
+                {
+                    return Err(format!(
+                        "clipped text {:?} at {bounds:?} in {clip:?}",
+                        t.galley.text()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+fn check_columns(ctx: &egui::Context, app: &PoetApp, case: Columns) -> Result<(), String> {
+    let bounds = |name: &str| {
+        egui::containers::panel::PanelState::load(ctx, egui::Id::new(name))
+            .map(|state| state.rect)
+            .ok_or_else(|| format!("missing panel {name}"))
+    };
+    let left = bounds("outline")?;
+    let right = bounds("rhymes")?;
+    let tabs = bounds("editor_tools")?;
+    let commands = bounds("editor_commands")?;
+    let aligned = |a: f32, b: f32| (a - b).abs() <= 1.0;
+    if !aligned(left.top(), tabs.top())
+        || !aligned(right.top(), tabs.top())
+        || !aligned(commands.top(), tabs.bottom())
+        || [tabs, commands]
+            .iter()
+            .any(|bar| !aligned(bar.left(), left.right()) || !aligned(bar.right(), right.left()))
+    {
+        return Err(format!(
+            "misaligned columns: {left:?} {tabs:?} {commands:?} {right:?}"
+        ));
+    }
+    let panel = egui::LayerId::background();
+    match case {
+        Columns::PinnedMenu => {
+            let id = egui::Id::new(MORE_MENU);
+            if !app.panels.pin_outline
+                || !app.panels.pin_rhymes
+                || !ctx.memory(|m| m.is_popup_open(id))
+            {
+                return Err("expected both panels pinned and More menu open".into());
+            }
+            let popup = egui::LayerId::new(egui::Order::Foreground, id);
+            visible_label(ctx, popup, "Закрепить структуру")?;
+            visible_label(ctx, popup, "Закрепить рифмы")?;
+        }
+        Columns::NoExact => {
+            if app.rhyme_mode != core::RhymeMode::Exact
+                || app.rhyme_mode.count(&app.candidates) != 0
+            {
+                return Err("expected no exact rhymes".into());
+            }
+            visible_label(ctx, panel, "Точных рифм нет.")?;
+            visible_label(
+                ctx,
+                panel,
+                &format!("Показать другие ({})", format_count(app.candidates.len())),
+            )?;
+        }
+        Columns::ManualAnchor => {
+            let field = ctx
+                .read_response("rhyme_anchor".into())
+                .ok_or("missing anchor input")?
+                .interact_rect;
+            let auto = visible_label(ctx, panel, "Авто")?;
+            if app.anchor != "душа"
+                || app.anchor_line.is_some()
+                || !aligned(right.width(), 290.0)
+                || !right.contains_rect(auto)
+                || field.right() > auto.left()
+                || !field.y_range().contains(auto.center().y)
+            {
+                return Err(format!(
+                    "manual anchor layout: {right:?} {field:?} {auto:?}"
+                ));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 impl PoetApp {
+    pub(super) fn smoke_keyboard(&self, input: &mut egui::RawInput) {
+        if columns_fixture().is_some() {
+            input.events.push(egui::Event::PointerGone);
+            return;
+        }
+        // Hidden smoke windows do not receive OS keyboard focus.
+        if quiet_fixture().is_none()
+            && find_window().is_none()
+            && !std::env::args().any(|arg| {
+                matches!(
+                    arg.as_str(),
+                    "--smoke-rhymes-keyboard"
+                        | "--smoke-stress-keyboard"
+                        | "--smoke-meter-keyboard"
+                        | "--smoke-find-keyboard"
+                )
+            })
+        {
+            return;
+        }
+        input.focused = true;
+        let (key, modifiers) = match self.smoke_stage {
+            26 => (egui::Key::R, egui::Modifiers::COMMAND),
+            28 => (egui::Key::ArrowDown, egui::Modifiers::NONE),
+            29 | 38 => (egui::Key::Enter, egui::Modifiers::COMMAND),
+            30 => (egui::Key::ArrowRight, egui::Modifiers::NONE),
+            33..=35 => (egui::Key::F11, egui::Modifiers::NONE),
+            36 => (egui::Key::F, egui::Modifiers::COMMAND),
+            37 => {
+                input.events.push(egui::Event::Text("ветром".into()));
+                return;
+            }
+            39 => (egui::Key::Enter, egui::Modifiers::NONE),
+            41 if find_window() == Some(FindWindow::Dictionary) => {
+                input.events.push(egui::Event::Text("черновик".into()));
+                return;
+            }
+            42 | 43 => (egui::Key::Escape, egui::Modifiers::NONE),
+            _ => return,
+        };
+        input.events.push(egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        });
+        if matches!(key, egui::Key::F11 | egui::Key::Escape) {
+            // Release between consecutive key presses.
+            input.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers,
+            });
+        }
+    }
+
+    fn smoke_find_window(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        let dictionary = find_window() == Some(FindWindow::Dictionary);
+        let start = FIND_VERSE.rfind("ветром").unwrap();
+        let hit = start..start + "ветром".len();
+        if self.text != FIND_VERSE {
+            return Err("input escaped to the poem".into());
+        }
+        if self.smoke_stage < 43 && self.find.active() != Some(&hit) {
+            return Err("search lost its second match".into());
+        }
+        match self.smoke_stage {
+            39 => {
+                // Opening an auxiliary window from the menu takes focus off the query.
+                ctx.memory_mut(|m| m.stop_text_input());
+                if dictionary {
+                    self.open_dictionary();
+                } else {
+                    self.show_history = true;
+                    self.history.as_ref().ok_or("missing history")?.catalogue();
+                }
+            }
+            40 => {
+                if dictionary {
+                    ctx.read_response("dictionary_path".into())
+                        .ok_or("missing dictionary field")?
+                        .request_focus();
+                }
+            }
+            41 => {
+                if self.find.focused(ctx) || !(self.show_dictionary || self.show_history) {
+                    return Err("expected window above inactive search".into());
+                }
+                if !dictionary {
+                    visible_label(
+                        ctx,
+                        egui::LayerId::new(egui::Order::Middle, windows::HISTORY.into()),
+                        "Обновить список",
+                    )?;
+                } else if !self.dictionary_draft.contains("черновик")
+                    || self.recovery_session().dictionary_folder
+                        != storage::default_dictionary_folder().to_string_lossy()
+                {
+                    return Err("dictionary draft not edited or saved before connection".into());
+                }
+            }
+            42 => {
+                if self.show_dictionary || self.show_history || !self.find.focused(ctx) {
+                    return Err("first Esc did not return to the search field".into());
+                }
+                visible_label(ctx, egui::LayerId::background(), "2 из 2")?;
+            }
+            43 => {
+                let id = self.poem_editor_id.ok_or("missing editor")?;
+                let selection = egui::TextEdit::load_state(ctx, id)
+                    .and_then(|state| state.cursor.char_range())
+                    .ok_or("missing selection after Esc")?;
+                if self.find.open
+                    || !ctx.memory(|m| m.has_focus(id))
+                    || selection.secondary.index != core::byte_to_char(FIND_VERSE, hit.start)
+                    || selection.primary.index != core::byte_to_char(FIND_VERSE, hit.end)
+                {
+                    return Err("second Esc did not select the second match in the editor".into());
+                }
+                if dictionary {
+                    self.open_dictionary();
+                    if self.dictionary_draft
+                        != storage::default_dictionary_folder().to_string_lossy()
+                    {
+                        return Err("cancelled dictionary path returned on reopening".into());
+                    }
+                }
+                self.smoke_started = Instant::now();
+                self.smoke_stage = 2;
+                return Ok(());
+            }
+            _ => unreachable!(),
+        }
+        self.smoke_stage += 1;
+        ctx.request_repaint();
+        Ok(())
+    }
+
     fn wait_for_metadata(&mut self) -> Result<(), String> {
         if let Some(pending) = self.opening.take() {
             let snapshot = pending
@@ -24,6 +361,7 @@ impl PoetApp {
                 .map_err(|e| e.to_string())?;
                 if serde_json::to_value(self.recovery_session()).unwrap()
                     != serde_json::to_value(&expected.session).unwrap()
+                    || (ctx.theme() == egui::Theme::Light) != expected.session.light_theme
                     || self.saved_text != expected.saved_text
                     || self.saved_title != expected.saved_title
                     || self.document_id != expected.document_id
@@ -88,6 +426,8 @@ impl PoetApp {
                 });
                 self.editor_tab = EditorTab::Meter;
                 self.compact_rhymes = true;
+                self.panels.outline_hidden[EditorTab::Meter as usize] = true;
+                self.panels.pin_rhymes = true;
                 self.undo = vec![self.snapshot()];
                 self.redo = vec![self.snapshot()];
                 self.record_revision("Разметка до перезапуска");
@@ -305,6 +645,9 @@ impl PoetApp {
     // Developer-only end-to-end command test. It uses a separate fixture,
     // never restores or writes the user's recovery file, and captures the GPU frame.
     pub(super) fn smoke_update(&mut self, ctx: &egui::Context) {
+        if (26..=43).contains(&self.smoke_stage) && ctx.will_discard() {
+            return;
+        }
         let directory = storage::app_directory().join("tmp/smoke-test");
         let finish = |ctx: &egui::Context, result: Result<(), String>| {
             let _ = std::fs::create_dir_all(&directory);
@@ -314,6 +657,31 @@ impl PoetApp {
                         "PASS: opened/recovered file saving, save-as, repeated save and failed write handling".into()
                     } else if std::env::args().any(|arg| arg == "--smoke-dictionary-cache") {
                         "PASS: loaded complete cached dictionary on second launch, search and replace".into()
+                    } else if columns_fixture().is_some() {
+                        "PASS: three columns, tabs and commands aligned with editor, rhyme results and screenshot".into()
+                    } else if let Some(window) = find_window() {
+                        let action = match window {
+                            FindWindow::Dictionary => "cancel dictionary path and reopen",
+                            FindWindow::History => "close history",
+                        };
+                        format!("PASS: {action}, Esc returns to search, second Esc selects second match")
+                    } else if std::env::args().any(|arg| arg == "--smoke-find-keyboard") {
+                        "PASS: Ctrl+F, search match, highlight checkbox and Ctrl+Enter in search"
+                            .into()
+                    } else if std::env::args().any(|arg| {
+                        matches!(
+                            arg.as_str(),
+                            "--smoke-stress-keyboard" | "--smoke-meter-keyboard"
+                        )
+                    }) {
+                        "PASS: Ctrl+Enter, keyboard stress preview without editing and screenshot"
+                            .into()
+                    } else if let Some((_, _, focus)) = quiet_fixture() {
+                        if focus {
+                            "PASS: F11 enter, restore, re-enter, pinned panels, tab, text, cursor and screenshot".into()
+                        } else {
+                            "PASS: manual stress, no unresolved words and screenshot".into()
+                        }
                     } else {
                         "PASS: import, search, replace, undo, redo, preview and screenshot".into()
                     }
@@ -323,6 +691,20 @@ impl PoetApp {
             let _ = std::fs::write(directory.join("result.txt"), report);
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         };
+        if self.light_theme != std::env::var_os("POETRHYMER_TEST_LIGHT").is_some()
+            || self.light_theme != (ctx.theme() == egui::Theme::Light)
+            || self.light_theme == ctx.style().visuals.dark_mode
+        {
+            finish(ctx, Err("wrong editor appearance".into()));
+            return;
+        }
+        if self.fonts.warnings.iter().any(Option::is_some) {
+            finish(
+                ctx,
+                Err(format!("font fallback: {:?}", self.fonts.preferences)),
+            );
+            return;
+        }
         if self.smoke_started.elapsed() > Duration::from_secs(60) {
             finish(ctx, Err("test timed out".into()));
             return;
@@ -363,8 +745,95 @@ impl PoetApp {
                 finish(ctx, Err("багажа missing from candidates".into()));
             }
         } else if self.smoke_stage == 1 && !self.search_loading && self.search_due.is_none() {
+            if let Some(case) = columns_fixture() {
+                self.switch_tab(case.tab());
+                self.panels.pin_outline = true;
+                self.panels.pin_rhymes = true;
+                self.chosen = None;
+                self.navigate_to(0);
+                match case {
+                    Columns::Wide => {
+                        // Request both maximum widths, even on a narrow screen.
+                        panel_width(ctx, "outline", 250.0);
+                        panel_width(ctx, "rhymes", 460.0);
+                    }
+                    Columns::PinnedMenu => {
+                        ctx.memory_mut(|m| m.open_popup(egui::Id::new(MORE_MENU)));
+                    }
+                    Columns::NoExact => {
+                        // Keep the real dictionary's lower tiers to simulate an empty exact tier.
+                        self.rhyme_mode = core::RhymeMode::Exact;
+                        let exact = self.rhyme_mode.count(&self.candidates);
+                        self.candidates.drain(..exact);
+                    }
+                    Columns::ManualAnchor => {
+                        panel_width(ctx, "rhymes", 290.0);
+                        self.anchor = "душа".into();
+                        self.anchor_line = None;
+                        self.remember_anchor();
+                        self.select_word(self.text.find("фуража").unwrap());
+                    }
+                    Columns::Tab(_) => {}
+                }
+                self.set_status("", false);
+                self.smoke_started = Instant::now();
+                self.smoke_stage = 2;
+                ctx.request_repaint();
+                return;
+            }
+            if let Some((tab, verse, focus)) = quiet_fixture() {
+                self.replace_document(verse.into(), None);
+                self.switch_tab(tab);
+                self.panels.pin_outline = focus;
+                self.panels.pin_rhymes = focus;
+                if tab == EditorTab::Stress {
+                    self.stress_marks.push(stress::Mark {
+                        start: verse.find("ветер").unwrap(),
+                        word: "ветер".into(),
+                        vowel: Some(0),
+                    });
+                }
+                self.requested_cursor = Some(15);
+                self.smoke_stage = 32;
+                ctx.request_repaint();
+                return;
+            }
+            if std::env::args().any(|arg| arg == "--smoke-rhymes-keyboard") {
+                let at = core::byte_to_char(&self.text, self.text.find("Заготовил").unwrap());
+                focus_poem_cursor(ctx, self.poem_editor_id.unwrap(), at);
+                self.auto_rhymes = None;
+                self.smoke_stage = 26;
+                ctx.request_repaint();
+                return;
+            }
+            if find_window().is_some() {
+                self.replace_document(FIND_VERSE.into(), None);
+                self.smoke_stage = 31;
+                ctx.request_repaint();
+                return;
+            }
+            let meter_keys = std::env::args().any(|arg| {
+                matches!(
+                    arg.as_str(),
+                    "--smoke-meter-keyboard" | "--smoke-find-keyboard"
+                )
+            });
+            if meter_keys || std::env::args().any(|arg| arg == "--smoke-stress-keyboard") {
+                self.replace_document(
+                    "[Куплет 1]\n…Фыжобряк тихонько дышит,\nОблачённый ветром слышит.\n".into(),
+                    None,
+                );
+                self.switch_tab(if meter_keys {
+                    EditorTab::Meter
+                } else {
+                    EditorTab::Stress
+                });
+                self.navigate_to(self.text.find("Фыжобряк").unwrap());
+                self.smoke_stage = 31;
+                return;
+            }
             if std::env::args().any(|arg| arg == "--smoke-meter") {
-                let verse = "[Куплет 1]\nМой дя́дя са́мых че́стных пра́вил,\nКогда́ не в шу́тку занемо́г,\nОн уважа́ть себя́ заста́вил\nИ лу́чше вы́думать не мог.\n[Припев]\nМа́ма ма́ма ма́ма ма́ма\n";
+                let verse = METER_VERSE;
                 self.replace_document(verse.into(), None);
                 self.meter_symbols = std::env::args().any(|arg| arg == "--smoke-meter-symbols");
                 self.editor_tab = EditorTab::Meter;
@@ -511,6 +980,13 @@ impl PoetApp {
             if std::env::args().any(|arg| arg == "--smoke-rhymes-list") {
                 self.chosen = None;
             }
+            if std::env::args().any(|arg| arg == "--smoke-rhymes-loading") {
+                self.chosen = None;
+                self.candidates.clear();
+                self.lexicon = None;
+                self.dictionary_loading = Some("Rhymes".into());
+                panel_width(ctx, "rhymes", 290.);
+            }
             if std::env::args().any(|arg| arg == "--smoke-dictionary-cache") {
                 if !self.lexicon.as_ref().is_some_and(|lex| lex.cached) {
                     finish(
@@ -519,14 +995,175 @@ impl PoetApp {
                     );
                     return;
                 }
-                self.show_dictionary = true;
+                self.open_dictionary();
             }
             if std::env::args().any(|arg| arg == "--smoke-updates") {
                 self.show_updates = true;
                 self.restart_available = true;
                 self.update_message = "Обновление установлено.".into();
             }
+            if std::env::args().any(|arg| arg == "--smoke-menu") {
+                ctx.memory_mut(|m| m.open_popup(egui::Id::new(MORE_MENU)));
+            }
+            if std::env::args()
+                .any(|arg| matches!(arg.as_str(), "--smoke-fonts" | "--smoke-font-list"))
+            {
+                self.fonts.toggle(ctx);
+            }
             self.set_status("Проверено: словарь, поиск, замена, отмена и повтор.", false);
+            self.smoke_started = Instant::now();
+            self.smoke_stage = 2;
+        } else if (32..=35).contains(&self.smoke_stage) {
+            let (tab, verse, focus) = quiet_fixture().unwrap();
+            let active = matches!(self.smoke_stage, 33 | 35);
+            let cursor = self
+                .poem_editor_id
+                .and_then(|id| egui::TextEdit::load_state(ctx, id))
+                .and_then(|state| state.cursor.char_range());
+            if self.editor_tab != tab
+                || self.text != verse
+                || self.focus_mode.active != active
+                || !cursor
+                    .is_some_and(|range| range.primary.index == 15 && range.secondary.index == 15)
+                || (focus
+                    && (self.outline_visible() == active
+                        || self.rhymes_visible() == active
+                        || !self.panels.pin_outline
+                        || !self.panels.pin_rhymes))
+            {
+                finish(
+                    ctx,
+                    Err(format!(
+                        "unexpected editor state at stage {}",
+                        self.smoke_stage
+                    )),
+                );
+                return;
+            }
+            if (tab == EditorTab::Stress && self.stress_analysis.is_none())
+                || (tab == EditorTab::Meter && self.meter_analysis.is_none())
+            {
+                ctx.request_repaint_after(Duration::from_millis(50));
+                return;
+            }
+            if tab == EditorTab::Stress {
+                let tokens = &self.stress_analysis.as_ref().unwrap().tokens;
+                if !tokens.iter().any(|t| t.source == stress::Source::Manual)
+                    || tokens.iter().any(|t| {
+                        stress::needs_mark(&t.word)
+                            && matches!(
+                                t.source,
+                                stress::Source::Unknown | stress::Source::Ambiguous
+                            )
+                    })
+                {
+                    finish(
+                        ctx,
+                        Err("expected a manual mark and no unresolved words".into()),
+                    );
+                    return;
+                }
+            }
+            if focus && self.smoke_stage < 35 {
+                self.smoke_stage += 1;
+            } else {
+                if std::env::args().any(|arg| arg == "--smoke-stress-help") {
+                    ctx.memory_mut(|m| m.open_popup(egui::Id::new("stress_help_popup")));
+                }
+                self.smoke_started = Instant::now();
+                self.smoke_stage = 2;
+            }
+        } else if self.smoke_stage == 26 {
+            if !self.rhymes_visible() || !self.focus_rhyme {
+                finish(ctx, Err("Ctrl+R did not start a search".into()));
+                return;
+            }
+            self.smoke_stage = 27;
+        } else if self.smoke_stage == 27 && !self.search_loading && self.search_due.is_none() {
+            if self.chosen != Some(0) || self.focused_candidate.is_none() {
+                finish(ctx, Err("missing initial keyboard preview".into()));
+                return;
+            }
+            self.smoke_stage = 28;
+            ctx.request_repaint();
+        } else if self.smoke_stage == 28 {
+            if self.chosen != Some(1) || self.text != SAMPLE {
+                finish(ctx, Err("ArrowDown did not preview without editing".into()));
+                return;
+            }
+            self.smoke_started = Instant::now();
+            self.smoke_stage = 2;
+        } else if self.smoke_stage == 31 && find_window().is_some() {
+            // Let replace_document place the caret before Ctrl+F takes the focus.
+            self.smoke_stage = 36;
+            ctx.request_repaint();
+        } else if self.smoke_stage == 31
+            && self.stress_analysis.is_some()
+            && (self.editor_tab != EditorTab::Meter || self.meter_analysis.is_some())
+        {
+            self.smoke_stage = if std::env::args().any(|arg| arg == "--smoke-find-keyboard") {
+                36
+            } else {
+                29
+            };
+            ctx.request_repaint();
+        } else if matches!(self.smoke_stage, 36 | 37) {
+            if !self.find.focused(ctx) {
+                finish(ctx, Err("Ctrl+F did not focus search".into()));
+                return;
+            }
+            self.smoke_stage = if self.smoke_stage == 37 && find_window().is_some() {
+                39
+            } else {
+                self.smoke_stage + 1
+            };
+            ctx.request_repaint();
+        } else if (39..=43).contains(&self.smoke_stage) {
+            if let Err(error) = self.smoke_find_window(ctx) {
+                finish(ctx, Err(error));
+                return;
+            }
+        } else if self.smoke_stage == 38 {
+            if self.stress_selected.is_some()
+                || self.editor_tab != EditorTab::Meter
+                || self
+                    .find
+                    .active()
+                    .and_then(|span| self.text.get(span.clone()))
+                    != Some("ветром")
+            {
+                finish(
+                    ctx,
+                    Err("Ctrl+Enter interfered with document search".into()),
+                );
+                return;
+            }
+            if let Err(error) = visible_label(ctx, egui::LayerId::background(), "Подсветить все")
+            {
+                finish(ctx, Err(error));
+                return;
+            }
+            self.smoke_started = Instant::now();
+            self.smoke_stage = 2;
+        } else if self.smoke_stage == 29 {
+            if self.stress_selected != self.text.find("Фыжобряк")
+                || (std::env::args().any(|arg| arg == "--smoke-meter-keyboard")
+                    && self.editor_tab != EditorTab::Meter)
+            {
+                finish(ctx, Err("Ctrl+Enter missed unknown word".into()));
+                return;
+            }
+            self.smoke_stage = 30;
+            ctx.request_repaint();
+        } else if self.smoke_stage == 30 {
+            let preview = ctx
+                .memory(|m| m.focused())
+                .and_then(|id| ctx.data(|data| data.get_temp::<usize>(id.with("Фыжобряк"))));
+            if preview != Some(1) || self.stress_selected.is_none() || !self.stress_marks.is_empty()
+            {
+                finish(ctx, Err("ArrowRight should only preview stress".into()));
+                return;
+            }
             self.smoke_started = Instant::now();
             self.smoke_stage = 2;
         } else if self.smoke_stage == 24 {
@@ -1046,6 +1683,132 @@ impl PoetApp {
             && (self.editor_tab != EditorTab::Stress || self.stress_analysis.is_some())
             && self.smoke_started.elapsed() > Duration::from_millis(400)
         {
+            if let Some(case) = columns_fixture() {
+                let tab = case.tab();
+                if self.search_loading
+                    || self.search_due.is_some()
+                    || (tab == EditorTab::Meter && self.meter_analysis.is_none())
+                    || self.editor_scroll > 1.0
+                {
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                    return;
+                }
+                if self.editor_tab != tab
+                    || !self.outline_visible()
+                    || !self.rhymes_visible()
+                    || self.candidates.is_empty()
+                    || !self
+                        .selection
+                        .as_ref()
+                        .is_some_and(|word| word.word == "фуража")
+                {
+                    finish(ctx, Err("missing column or rhyme results".into()));
+                    return;
+                }
+                if let Err(error) = check_columns(ctx, self, case) {
+                    finish(ctx, Err(error));
+                    return;
+                }
+            }
+            if std::env::args().any(|arg| arg == "--smoke-rhymes-loading") {
+                if let Err(e) = visible_label(
+                    ctx,
+                    egui::LayerId::background(),
+                    "Подготавливаем словарь Rhymes…",
+                ) {
+                    finish(ctx, Err(e));
+                    return;
+                }
+            }
+            if std::env::args().any(|arg| arg == "--smoke-font-list") {
+                if self.fonts.families().is_empty() {
+                    ctx.request_repaint_after(Duration::from_millis(20));
+                    return;
+                }
+                if !self.fonts.samples_ready() {
+                    ctx.request_repaint_after(Duration::from_millis(20));
+                    return;
+                }
+                if self.fonts.families().iter().any(|s| {
+                    s.eq_ignore_ascii_case(storage::OPEN_DYSLEXIC)
+                        || matches!(s.as_str(), "Symbol" | "Wingdings" | "Webdings")
+                }) {
+                    finish(ctx, Err("invalid system font list".into()));
+                    return;
+                }
+                let Some(popup) = ctx.memory(|m| {
+                    m.layer_ids().find(|layer| {
+                        layer.order == egui::Order::Foreground && m.is_popup_open(layer.id)
+                    })
+                }) else {
+                    finish(ctx, Err("missing font popup".into()));
+                    return;
+                };
+                let prefs = &self.fonts.preferences;
+                let search_visible = visible_label(ctx, popup, "Найти шрифт").is_ok();
+                if self.fonts.search_focused(ctx) == prefs.reading_mode
+                    || search_visible == prefs.reading_mode
+                {
+                    finish(
+                        ctx,
+                        Err("font search visibility or focus does not match the mode".into()),
+                    );
+                    return;
+                }
+                if prefs.reading_mode {
+                    let normal = if std::env::var_os("POETRHYMER_TEST_UI_PICKER").is_some() {
+                        &prefs.interface
+                    } else {
+                        &prefs.verse
+                    };
+                    let footer = format!("Обычный шрифт · {normal}");
+                    for label in storage::ReadingFont::SPECIAL
+                        .map(|font| font.name(""))
+                        .into_iter()
+                        .chain([footer.as_str()])
+                    {
+                        if let Err(e) = visible_label(ctx, popup, label) {
+                            finish(ctx, Err(e));
+                            return;
+                        }
+                    }
+                }
+            }
+            if std::env::args().any(|arg| arg == "--smoke-fonts") {
+                if !self.fonts.samples_ready() {
+                    ctx.request_repaint_after(Duration::from_millis(20));
+                    return;
+                }
+                let window = egui::LayerId::new(egui::Order::Middle, windows::FONTS.into());
+                let prefs = &self.fonts.preferences;
+                for label in [
+                    "У меня дислексия",
+                    "Для стихов",
+                    "Для интерфейса",
+                    "По умолчанию",
+                    "Готово",
+                    prefs.verse_face(),
+                    prefs.interface_face(),
+                ] {
+                    if let Err(error) = visible_label(ctx, window, label) {
+                        finish(ctx, Err(error));
+                        return;
+                    }
+                }
+            }
+            if ctx.will_discard() {
+                return;
+            }
+            if std::env::args().any(|arg| arg == "--smoke-preview") {
+                if let Err(e) = visible_label(ctx, egui::LayerId::background(), "багажа") {
+                    finish(ctx, Err(e));
+                    return;
+                }
+            }
+            if let Err(e) = check_text_edges(ctx) {
+                finish(ctx, Err(e));
+                return;
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
             self.smoke_stage = 3;
         } else if self.smoke_stage == 3 {
