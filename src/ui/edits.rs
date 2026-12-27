@@ -95,9 +95,30 @@ pub(super) struct Buffer<'a> {
     pub edit: &'a mut Option<Edit>,
 }
 
+// Include one line ending, taking the preceding one for a final line.
+pub(super) fn whole_line(text: &str, line: Range<usize>) -> Range<usize> {
+    if line.end < text.len() {
+        line.start..line.end + 1
+    } else if text[..line.start].ends_with("\r\n") {
+        line.start - 2..line.end
+    } else {
+        line.start.saturating_sub(1)..line.end
+    }
+}
+
 impl Buffer<'_> {
     fn delete_char_or_tag(&mut self, index: usize) -> CCursor {
         let byte = core::char_to_byte(self.text, index);
+        // A Windows line ending is a single edit from either direction.
+        // Leaving a bare CR behind makes the next tag look indented.
+        if self.text[byte..].starts_with("\r\n") {
+            return self
+                .delete_selected_ccursor_range([CCursor::new(index), CCursor::new(index + 2)]);
+        }
+        if self.text[..byte].ends_with('\r') && self.text[byte..].starts_with('\n') {
+            return self
+                .delete_selected_ccursor_range([CCursor::new(index - 1), CCursor::new(index + 1)]);
+        }
         let start = self.text[..byte].rfind('\n').map_or(0, |i| i + 1);
         let end = self.text[byte..]
             .find('\n')
@@ -106,14 +127,7 @@ impl Buffer<'_> {
         let tag_start = start + line.len() - line.trim_start().len();
         let tag_end = start + line.trim_end().len();
         if (tag_start..tag_end).contains(&byte) && formatter::bracketed(line).is_some() {
-            // The last line has no trailing newline, so take the preceding one.
-            let range = if end < self.text.len() {
-                start..end + 1
-            } else if self.text[..start].ends_with("\r\n") {
-                start - 2..end
-            } else {
-                start.saturating_sub(1)..end
-            };
+            let range = whole_line(self.text, start..end);
             let first = index - self.text[range.start..byte].chars().count();
             let last = index + self.text[byte..range.end].chars().count();
             return self.delete_selected_ccursor_range([CCursor::new(first), CCursor::new(last)]);
@@ -153,6 +167,13 @@ impl TextBuffer for Buffer<'_> {
     }
     fn insert_text(&mut self, text: &str, char_index: usize) -> usize {
         let start = core::char_to_byte(self.text, char_index);
+        let text = if text == "\n"
+            && (self.text[start..].starts_with("\r\n") || self.text[..start].ends_with("\r\n"))
+        {
+            "\r\n"
+        } else {
+            text
+        };
         self.record(start..start, text.len());
         self.text.insert_str(start, text);
         text.chars().count()

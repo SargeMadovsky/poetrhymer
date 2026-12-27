@@ -104,6 +104,12 @@ impl Column {
     }
 }
 
+pub(super) struct SecondaryEdit {
+    pub text: String,
+    pub cursor: usize,
+    pub edit: Option<edits::Edit>,
+}
+
 pub(super) struct Pair {
     primary_on_left: bool,
     secondary_role: Column,
@@ -339,7 +345,7 @@ impl Pair {
         height: f32,
         document: &str,
         tag_change: &mut Option<tag_menu::Change>,
-    ) -> Option<usize> {
+    ) -> Option<SecondaryEdit> {
         ui.spacing_mut().item_spacing.x = 0.;
         ui.add_space(self.left_inset);
         let padding = ui.spacing().button_padding;
@@ -368,12 +374,21 @@ impl Pair {
             }
         };
         let id = self.secondary_role.editor_id(document);
+        // Import runs on the search screen. AccessKit requires the focused
+        // widget to exist in the same frame, so focus only when rendering it.
+        if let Some(cursor) = ui
+            .ctx()
+            .data_mut(|d| d.remove_temp::<usize>(id.with("start_draft")))
+        {
+            focus_poem_cursor(ui.ctx(), id, cursor);
+        }
         tag_menu::prepare_delete(ui.ctx(), id, text);
+        let mut edit = None;
         let output = multiline_input(
             &child,
             &mut edits::Buffer {
                 text,
-                edit: &mut None,
+                edit: &mut edit,
             },
         )
         .id(id)
@@ -389,9 +404,6 @@ impl Pair {
         })
         .show(&mut child);
         tag_menu::show(&child, &output, text, tag_change);
-        if output.response.changed() && tag_menu::tags_changed(self.secondary.text(), text) {
-            tag_menu::number_secondary(ui.ctx(), id, text);
-        }
         ui.ctx()
             .accesskit_node_builder(id, |node| node.set_label(self.secondary_role.label()));
         ui.set_min_height(output.response.rect.height());
@@ -400,9 +412,16 @@ impl Pair {
             ui.add_space(left_width + 2. * padding.x + self.gap);
         }
         output.response.changed().then(|| {
-            egui::TextEdit::load_state(ui.ctx(), id)
-                .and_then(|state| state.cursor.char_range())
-                .map_or_else(|| text.chars().count(), |range| range.primary.index)
+            let cursor = output
+                .cursor_range
+                .map_or_else(|| text.chars().count(), |range| range.primary.ccursor.index);
+            // The galley holds the pre-edit text. Only copy it on a change,
+            // so idle frames do not clone the entire secondary document.
+            SecondaryEdit {
+                text: std::mem::replace(text, self.secondary.text().to_owned()),
+                cursor,
+                edit,
+            }
         })
     }
 
@@ -502,7 +521,7 @@ impl PoetApp {
         {
             return;
         }
-        let (left, right) = self.cover_texts();
+        let (left, _) = self.cover_texts();
         let range = egui::TextEdit::load_state(ctx, id)
             .and_then(|s| s.cursor.char_range())
             .map(|r| {
@@ -510,6 +529,14 @@ impl PoetApp {
                 core::char_to_byte(left, a.min(b))..core::char_to_byte(left, a.max(b))
             })
             .unwrap_or(left.len()..left.len());
+        if ctx.input_mut(|i| {
+            i.events.iter_mut().any(|event| match event {
+                egui::Event::Paste(input) => cover_sync::tag_paste(left, &range, input),
+                _ => false,
+            })
+        }) {
+            return;
+        }
         let before = &left[..range.start];
         let after = &left[range.end..];
         let inline = !before.rsplit('\n').next().unwrap_or("").trim().is_empty()
@@ -526,7 +553,12 @@ impl PoetApp {
         }) else {
             return;
         };
-        let (source, template) = formatter::paste_original(&format!("{before}{input}{after}"));
+        self.insert_original(ctx, &format!("{before}{input}{after}"));
+    }
+
+    pub(super) fn insert_original(&mut self, ctx: &egui::Context, input: &str) {
+        let (left, right) = self.cover_texts();
+        let (source, template) = formatter::paste_original(input);
         let source = tag_menu::numbered(source);
         let template = tag_menu::numbered(template);
         let empty = formatter::empty_cover_template(left, right);
@@ -543,18 +575,15 @@ impl PoetApp {
             }
             // Empty lyric rows have no characters in the template.
             self.requested_cursor = None;
-            focus_poem_cursor(
-                ctx,
-                draft_id(&self.document_id),
-                cursor.min(self.secondary_text.chars().count()),
-            );
+            let id = draft_id(&self.document_id).with("start_draft");
+            ctx.data_mut(|d| d.insert_temp(id, cursor.min(self.secondary_text.chars().count())));
         }
         ctx.request_repaint();
     }
 
-    // Transform only the focused cover paste before TextEdit consumes
-    // it, so selection replacement, caret placement and undo stay native.
-    pub(super) fn prepare_cover_paste(&self, ctx: &egui::Context, editor: egui::Id) -> bool {
+    // Distribute lyrics pasted at a section heading. Leave inline edits and
+    // ordinary selections to the focused TextEdit.
+    pub(super) fn prepare_cover_paste(&mut self, ctx: &egui::Context, editor: egui::Id) -> bool {
         let first = self.original_is_primary();
         let id = if first {
             draft_id(&self.document_id)
@@ -578,6 +607,34 @@ impl PoetApp {
             })
             .unwrap_or(draft.len()..draft.len());
         let whole = range == (0..draft.len());
+        // Structured pastes may touch several disjoint empty sections.
+        // Commit them together and keep the caret at the last inserted word.
+        let initial_template = (draft.is_empty()
+            && original
+                .lines()
+                .next()
+                .is_some_and(|s| formatter::bracketed(s).is_some()))
+        .then(|| tag_menu::numbered(formatter::tag_template(original)));
+        if !whole || initial_template.is_some() {
+            let target = initial_template.as_deref().unwrap_or(draft);
+            let structured = ctx.input(|i| {
+                i.events.iter().enumerate().find_map(|(index, event)| {
+                    let egui::Event::Paste(input) = event else {
+                        return None;
+                    };
+                    formatter::paste_into_sections(original, target, &range, input)
+                        .map(|(text, cursor)| (index, text, cursor))
+                })
+            });
+            if let Some((index, text, cursor)) = structured {
+                ctx.input_mut(|i| i.events.remove(index));
+                ctx.memory_mut(|m| m.close_popup());
+                self.apply_columns(original.to_owned(), text, true);
+                self.requested_cursor = None;
+                focus_poem_cursor(ctx, editor, cursor);
+                return true;
+            }
+        }
         let before = &draft[..range.start];
         let after = &draft[range.end..];
         let inline = !before.rsplit('\n').next().unwrap_or("").trim().is_empty()
@@ -592,6 +649,9 @@ impl PoetApp {
                     continue;
                 }
                 let multiline = contents.trim_end().contains(['\n', '\r']);
+                if cover_sync::tag_paste(draft, &range, contents) {
+                    continue;
+                }
                 if whole {
                     *contents = formatter::cover_paste(original, contents);
                 // Clicking a template tag selects it. A multiline paste still
@@ -651,6 +711,98 @@ impl PoetApp {
         }
     }
 
+    // Both cover editors use document history, including Ctrl+Z while
+    // focus is in the non-primary column. One paired change is one undo.
+    pub(super) fn edit_secondary(&mut self, ctx: &egui::Context, change: SecondaryEdit) {
+        let SecondaryEdit {
+            mut text,
+            mut cursor,
+            edit,
+        } = change;
+        let preview = self.original_is_primary();
+        let tags_changed = tag_menu::tags_changed(&self.secondary_text, &text);
+        let mirrored = edit
+            .as_ref()
+            .and_then(|edit| cover_sync::mirror(&self.secondary_text, &text, &self.text, edit));
+        let typed_tag = tags_changed
+            && self.last_typing.is_some()
+            && self
+                .undo
+                .last()
+                .and_then(|s| s.cover_edit.as_ref())
+                .is_some_and(|(before, partial)| {
+                    partial == &self.secondary_text
+                        && cover_sync::typed_tag(before, &text, edit.as_ref())
+                });
+        if tags_changed {
+            let id = if preview {
+                draft_id(&self.document_id)
+            } else {
+                original_id(&self.document_id)
+            };
+            tag_menu::number_secondary(ctx, id, &mut text);
+            if let Some(range) =
+                egui::TextEdit::load_state(ctx, id).and_then(|s| s.cursor.char_range())
+            {
+                cursor = range.primary.index;
+            }
+        }
+        if preview && formatter::has_lyrics(&text) {
+            self.apply_columns(self.text.clone(), text, true);
+            self.requested_cursor = Some(cursor);
+        } else {
+            let now = Instant::now();
+            let separate = tags_changed
+                || mirrored.is_some()
+                || ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
+            let coalesce = typed_tag
+                || (!separate
+                    && self
+                        .last_typing
+                        .is_some_and(|last| now.duration_since(last) < Duration::from_millis(650))
+                    && self.undo.last().is_some_and(|s| s.cover_edit.is_some()));
+            if coalesce {
+                if let Some((_, after)) = self.undo.last_mut().and_then(|s| s.cover_edit.as_mut()) {
+                    after.clone_from(&text);
+                }
+                self.secondary_text = text;
+                self.redo.clear();
+            } else {
+                let mut previous = self.snapshot();
+                self.set_secondary(&mut previous, text);
+                self.push_undo(previous);
+            }
+            self.last_typing = (!separate).then_some(now);
+            if let Some(peer) = mirrored {
+                self.replace_tagged_text(peer);
+                self.finish_document_edit("Структура кавера");
+            } else {
+                self.save_layout();
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    // A TXT opened directly in Cover can have tags but no draft yet.
+    // Do not generate an artificial original when only a .cover was opened.
+    pub(super) fn missing_cover_template(&self) -> Option<String> {
+        if self.editor_tab != EditorTab::Cover
+            || !self.original_is_primary()
+            || !self.secondary_text.is_empty()
+        {
+            return None;
+        }
+        let template = formatter::tag_template(&self.text);
+        (!template.trim().is_empty()).then(|| tag_menu::numbered(template))
+    }
+
+    pub(super) fn set_secondary(&mut self, previous: &mut DocumentState, text: String) {
+        if text != self.secondary_text {
+            let before = std::mem::replace(&mut self.secondary_text, text);
+            previous.cover_edit = Some((before, self.secondary_text.clone()));
+        }
+    }
+
     pub(super) fn apply_columns(&mut self, original: String, text: String, right_chosen: bool) {
         let (original, text, right_chosen) = if right_chosen && !formatter::has_lyrics(&text) {
             (text, original, false)
@@ -661,10 +813,7 @@ impl PoetApp {
         let mut previous = self.snapshot();
         previous.cover_position = Some(self.right_chosen);
         self.right_chosen = right_chosen;
-        if original != self.secondary_text {
-            let before = std::mem::replace(&mut self.secondary_text, original);
-            previous.cover_edit = Some((before, self.secondary_text.clone()));
-        }
+        self.set_secondary(&mut previous, original);
         self.push_undo(previous);
         self.last_typing = None;
         self.replace_tagged_text(text);
@@ -695,7 +844,7 @@ impl PoetApp {
         } else {
             ("Копировать вправо", "Переместить вправо")
         };
-        let (copy, transfer, swap) = ui
+        let (copy, transfer, swap, search) = ui
             .horizontal_wrapped(|ui| {
                 let copy = ui
                     .add_enabled(can_transfer, egui::Button::new(copy_label))
@@ -709,10 +858,17 @@ impl PoetApp {
                     .button("Поменять местами")
                     .on_hover_text("Изменить порядок колонок. Оригинал и кавер сохранят свои роли.")
                     .clicked();
-                (copy, transfer, swap)
+                let search = ui
+                    .button("Найти песню")
+                    .on_hover_text("Поиск в LRCLIB и импорт в «Оригинал»")
+                    .clicked();
+                (copy, transfer, swap, search)
             })
             .inner;
-        if swap {
+        if search {
+            self.lyrics = Some(lyrics::Search::default());
+            ui.ctx().request_repaint();
+        } else if swap {
             self.panels.cover_first = !self.panels.cover_first;
             self.save_layout();
         } else if copy || transfer {

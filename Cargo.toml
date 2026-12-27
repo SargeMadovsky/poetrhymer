@@ -1,6 +1,6 @@
 [package]
 name = "poetrhymer"
-version = "0.3.20"
+version = "0.3.21"
 edition = "2021"
 default-run = "poetrhymer"
 description = "Локальный редактор стихов и песен"

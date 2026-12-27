@@ -4,6 +4,8 @@ use super::*;
 const METER_VERSE: &str = "[Куплет 1]\nМой дя́дя са́мых че́стных пра́вил,\nКогда́ не в шу́тку занемо́г,\nОн уважа́ть себя́ заста́вил\nИ лу́чше вы́думать не мог.\n[Припев]\nМа́ма ма́ма ма́ма ма́ма\n";
 const FOCUS_VERSE: &str = "[Куплет 1]\nЗа окном дрожит вода.\nТы спросил меня однажды, сколько капель нужно, чтобы разбудить весь город.\nЯ считала до рассвета.\nА потом сбилась со счёта.\n\n[Припев]\nСлышишь?\nТише, тише.\nДождь идёт по нашей крыше.\n";
 const STRESS_VERSE: &str = "[Куплет 1]\nПо́здний ве́чер. Го́род спит.\nТо́лько ветер ше́лестит.\nПод окно́м шумя́т кашта́ны,\nИ вдали́ река́ блести́т.\n\n[Припев]\nСлы́шишь ка́пли по стеклу́?\nЯ совсе́м не сплю.\n";
+const COVER_SOURCE: &str = "[Куплет 1]\nГорят в окнах огни,\nНа крыше тает снег.\n\n[Припев]\nСветлая дорога, белая берёза,\nСолнце на ладони, утро в окне.\n\n[Куплет 2]\nПлывут по небу тени,\nГудит ночной трамвай.\n\n[Припев]\nСветлая дорога, белая берёза,\nСолнце на ладони, утро в окне.\n\n[Припев]\nСветлая дорога, белая берёза,\nСолнце на ладони, утро в окне.";
+const COVER_INPUT: &str = "Светает за окном,\nВстаёт с реки туман.\n\n[Припев]\nДальний берег манит,\nВетер в поле дышит,\nЧайка над водою,\nСвет на реке.\n\nВдали белеет парус,\nИ берег всё видней.\n\n[Припев]\nДальний берег манит,\nВетер в поле дышит,\nЧайка над водою,\nСвет на реке.";
 const FIND_VERSE: &str = "[Куплет 1]\nЗа ветром гналась листва,\nЗа ветром спешили слова.\n";
 
 #[derive(Clone, Copy, PartialEq)]
@@ -209,6 +211,7 @@ impl PoetApp {
                 matches!(
                     arg.as_str(),
                     "--smoke-rhymes-keyboard"
+                        | "--smoke-cover"
                         | "--smoke-stress-keyboard"
                         | "--smoke-meter-keyboard"
                         | "--smoke-find-keyboard"
@@ -235,6 +238,23 @@ impl PoetApp {
                 return;
             }
             42 | 43 => (egui::Key::Escape, egui::Modifiers::NONE),
+            45 => (egui::Key::Enter, egui::Modifiers::NONE),
+            46 | 50 | 54 => (egui::Key::Z, egui::Modifiers::COMMAND),
+            47 | 51 => (egui::Key::Y, egui::Modifiers::COMMAND),
+            48 => {
+                input.events.push(egui::Event::Paste("[Проигрыш]".into()));
+                return;
+            }
+            49 => {
+                input.events.push(egui::Event::Paste("Бридж:\r\n".into()));
+                return;
+            }
+            53 | 55 => {
+                input
+                    .events
+                    .push(egui::Event::Paste(COVER_INPUT.replace('\n', "\r\n")));
+                return;
+            }
             _ => return,
         };
         input.events.push(egui::Event::Key {
@@ -649,7 +669,7 @@ impl PoetApp {
     // Developer-only end-to-end command test. It uses a separate fixture,
     // never restores or writes the user's recovery file, and captures the GPU frame.
     pub(super) fn smoke_update(&mut self, ctx: &egui::Context) {
-        if (26..=43).contains(&self.smoke_stage) && ctx.will_discard() {
+        if (26..=55).contains(&self.smoke_stage) && ctx.will_discard() {
             return;
         }
         let directory = storage::app_directory().join("tmp/smoke-test");
@@ -658,7 +678,7 @@ impl PoetApp {
             let report = match result {
                 Ok(()) => {
                     if std::env::args().any(|arg| arg == "--smoke-cover") {
-                        "PASS: separate UTF-8 files, reopened cover and screenshot".into()
+                        "PASS: separate UTF-8 files, reopened cover, paired gaps, tag change, new tag across 1:2 lyrics, undo/redo, paste before/after verse tag and screenshot".into()
                     } else if std::env::args().any(|arg| arg == "--smoke-files") {
                         "PASS: opened/recovered file saving, save-as, repeated save and failed write handling".into()
                     } else if std::env::args().any(|arg| arg == "--smoke-dictionary-cache") {
@@ -744,8 +764,100 @@ impl PoetApp {
                 finish(ctx, Err(error));
                 return;
             }
-            self.smoke_stage = 2;
-            self.smoke_started = Instant::now();
+            self.smoke_stage = 44;
+            ctx.request_repaint();
+            return;
+        }
+        if (44..=51).contains(&self.smoke_stage) {
+            // The original is the secondary TextEdit here. Its keyboard
+            // shortcuts must undo/redo the entire edit, not just its own gap.
+            let (source, draft) = self.cover_texts();
+            if self.smoke_stage == 44 {
+                let at = core::byte_to_char(source, source.find("[Припев]").unwrap());
+                focus_poem_cursor(ctx, cover::original_id(&self.document_id), at);
+            } else {
+                let tag = if self.smoke_stage >= 48 {
+                    "[Проигрыш]"
+                } else {
+                    "[Припев]"
+                };
+                let gap = format!("\n\n{tag}");
+                if ![source, draft].iter().all(|text| {
+                    text.contains(tag) && text.contains(&gap) == (self.smoke_stage != 46)
+                }) {
+                    finish(
+                        ctx,
+                        Err(format!(
+                            "cover synchronization at stage {}: {source:?} / {draft:?}",
+                            self.smoke_stage
+                        )),
+                    );
+                    return;
+                }
+                if self.smoke_stage == 47 {
+                    let at = core::byte_to_char(draft, draft.find(tag).unwrap());
+                    tag_menu::select(ctx, self.poem_editor_id.unwrap(), at, tag.chars().count());
+                } else if self.smoke_stage == 48 {
+                    let at = core::byte_to_char(source, source.find("Солнце на ладони").unwrap());
+                    focus_poem_cursor(ctx, cover::original_id(&self.document_id), at);
+                } else if self.smoke_stage >= 49 {
+                    // The first long line in the original matches two in the cover.
+                    let inserted = self.smoke_stage != 50;
+                    for (text, lyric) in [(source, "Солнце на ладони"), (draft, "Чайка над водою")]
+                    {
+                        if text.matches("[Бридж]").count() != usize::from(inserted)
+                            || text.contains(&format!("\n[Бридж]\n{lyric}")) != inserted
+                        {
+                            finish(
+                                ctx,
+                                Err(format!("new tag at stage {}: {text:?}", self.smoke_stage)),
+                            );
+                            return;
+                        }
+                    }
+                }
+            }
+            if self.smoke_stage == 51 {
+                let template =
+                    formatter::tag_template(COVER_SOURCE).replacen("\n\n[Припев]", "\n[Припев]", 1);
+                self.apply_columns(COVER_SOURCE.into(), template, true);
+            }
+            self.smoke_stage += 1;
+            ctx.request_repaint();
+            return;
+        }
+        if (52..=55).contains(&self.smoke_stage) {
+            let (original, draft) = self.cover_texts();
+            if self.smoke_stage == 52 || self.smoke_stage == 54 {
+                if !self.original_is_primary() || formatter::has_lyrics(draft) {
+                    finish(ctx, Err("template or undo after paste is incorrect".into()));
+                    return;
+                }
+                let cursor = if self.smoke_stage == 52 {
+                    "[Куплет 1]".chars().count()
+                } else {
+                    0
+                };
+                focus_poem_cursor(ctx, cover::draft_id(&self.document_id), cursor);
+            } else {
+                let expected = format!(
+                    "[Куплет 1]\n{}\n\n[Припев]\n\n",
+                    COVER_INPUT.replace("\n\nВдали", "\n\n[Куплет 2]\nВдали")
+                );
+                if original != COVER_SOURCE || draft != expected || !self.right_chosen {
+                    finish(
+                        ctx,
+                        Err(format!("paste at stage {}: {draft:?}", self.smoke_stage)),
+                    );
+                    return;
+                }
+            }
+            if self.smoke_stage == 55 {
+                self.smoke_stage = 2;
+                self.smoke_started = Instant::now();
+            } else {
+                self.smoke_stage += 1;
+            }
             ctx.request_repaint();
             return;
         }

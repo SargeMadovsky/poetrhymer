@@ -2,7 +2,10 @@
 //! It does not interpret list prefixes as markup: dashes may be dialogue.
 
 pub(crate) mod alignment;
+mod cover_insert;
 mod repeats;
+
+pub(crate) use cover_insert::paste_into_sections;
 
 pub struct FormattedPaste {
     pub text: String,
@@ -449,11 +452,15 @@ pub(crate) fn empty_cover_template(original: &str, draft: &str) -> bool {
     {
         return false;
     }
+    // Empty slots move when a long line is split into two. Compare the
+    // headings themselves so a shifted but otherwise identical template
+    // remains editable. Extra user headings are never disposable.
     let source = cover_template(original);
-    draft.split('\n').enumerate().all(|(i, line)| {
-        line.trim().is_empty()
-            || (bracketed(line).is_some() && source.get(i).is_some_and(|s| s.trim() == line.trim()))
-    })
+    let mut headers = source.iter().filter_map(|s| bracketed(s));
+    draft
+        .lines()
+        .filter_map(bracketed)
+        .all(|name| headers.any(|h| h == name))
 }
 
 pub(crate) fn cover_paste(original: &str, input: &str) -> String {
@@ -481,25 +488,24 @@ pub fn format_cover(original: &str, draft: &str) -> (String, String) {
     // The original already supplies the template, so don't infer competing
     // boundaries from the incomplete translation.
     let mut draft = labeled_lines(&format_paste(draft, false).text);
+    cover_insert::repair_glued_template(&source, &mut draft);
     repair_boundary(&source, &mut draft);
     let aligned = align_cover(&source, &draft);
     (source.join("\n"), aligned)
 }
 
 pub(crate) fn paste_original(input: &str) -> (String, String) {
-    let lines = tag_song(input, false).lines;
-    let template = lines
-        .iter()
-        .map(|s| {
-            if bracketed(s).is_some() {
-                s.as_str()
-            } else {
-                ""
-            }
-        })
+    let source = tag_song(input, false).lines.join("\n");
+    let template = tag_template(&source);
+    (source, template)
+}
+
+pub(crate) fn tag_template(source: &str) -> String {
+    source
+        .split('\n')
+        .map(|line| if bracketed(line).is_some() { line } else { "" })
         .collect::<Vec<_>>()
-        .join("\n");
-    (lines.join("\n"), template)
+        .join("\n")
 }
 
 fn section_key(line: &str) -> Option<(String, Option<String>)> {
@@ -558,33 +564,79 @@ pub(crate) fn section_pairs<L: AsRef<str>, R: AsRef<str>>(
     pairs
 }
 
-// If the pasted version has stanza breaks but no labels, use those
-// boundaries only when the stanza count matches the original sections.
-fn stanza_headings(source: &[String], draft: &[String]) -> Option<Vec<String>> {
-    if draft.iter().any(|s| bracketed(s).is_some()) {
-        return None;
-    }
-    let headings: Vec<_> = source
+// A paste may contain just the first few sections, with labels on the
+// choruses only. Use explicit headings as anchors and keep blank-separated
+// stanzas together. Never spread the last chorus over the empty repeats.
+fn align_stanzas(source: &[String], draft: &[String]) -> Option<String> {
+    let headers: Vec<_> = source
         .iter()
         .enumerate()
-        .filter(|(_, s)| bracketed(s).is_some())
+        .filter_map(|(i, line)| bracketed(line).map(|_| i))
         .collect();
-    if headings.len() < 2 || headings[0].0 != 0 {
+    if headers.first() != Some(&0) {
         return None;
     }
-    let stanzas: Vec<_> = draft
-        .split(|s| s.trim().is_empty())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if headings.len() != stanzas.len() {
-        return None;
+    let mut sections = vec![None; headers.len()];
+    let mut explicit = vec![false; headers.len()];
+    let mut next = 0;
+    let mut pos = 0;
+    let mut paired = section_pairs(source, draft).into_iter();
+    while pos < draft.len() {
+        if draft[pos].trim().is_empty() {
+            pos += 1;
+            continue;
+        }
+        if bracketed(&draft[pos]).is_some() {
+            let (i, j) = paired.next()?;
+            let target = headers.binary_search(&i).ok()?;
+            if j != pos || target < next {
+                return None;
+            }
+            next = target;
+            explicit[next] = true;
+            pos += 1;
+            while pos < draft.len() && draft[pos].trim().is_empty() {
+                pos += 1;
+            }
+        }
+        let start = pos;
+        while pos < draft.len() && !draft[pos].trim().is_empty() && bracketed(&draft[pos]).is_none()
+        {
+            pos += 1;
+        }
+        *sections.get_mut(next)? = Some(&draft[start..pos]);
+        next += 1;
     }
-    let mut result = Vec::new();
-    for ((_, tag), lyrics) in headings.into_iter().zip(stanzas) {
-        result.push(tag.clone());
-        result.extend_from_slice(lyrics);
+    let mut out = Vec::new();
+    for (k, &i) in headers.iter().enumerate() {
+        let end = headers.get(k + 1).copied().unwrap_or(source.len());
+        let rows = &source[i + 1..end];
+        out.push(source[i].clone());
+        let Some(lyrics) = sections[k].filter(|lines| !lines.is_empty()) else {
+            out.extend(std::iter::repeat_n(String::new(), rows.len()));
+            continue;
+        };
+        // An unbroken paste may span several sections. Fall back to the
+        // syllable-based split if the remaining lines cannot fit this one.
+        let gaps = rows
+            .iter()
+            .rev()
+            .take_while(|s| s.trim().is_empty())
+            .count();
+        let body = &rows[..rows.len() - gaps];
+        if sections.get(k + 1).is_some_and(Option::is_none)
+            && !(explicit[k] && section_key(&source[i]) == section_key(&source[end]))
+            && lyrics.len() > body.len()
+            && alignment::groups(&lyric_counts(body), &lyric_counts(lyrics))
+                .iter()
+                .any(|&(l, _)| l == 0)
+        {
+            return None;
+        }
+        out.extend(align_block(body, lyrics).split('\n').map(str::to_owned));
+        out.extend(std::iter::repeat_n(String::new(), gaps));
     }
-    Some(result)
+    Some(out.join("\n"))
 }
 
 fn align_cover(source: &[String], draft: &[String]) -> String {
@@ -604,8 +656,9 @@ fn align_cover(source: &[String], draft: &[String]) -> String {
             .collect::<Vec<_>>()
             .join("\n");
     }
-    let tagged = stanza_headings(source, draft);
-    let draft = tagged.as_deref().unwrap_or(draft);
+    if let Some(text) = align_stanzas(source, draft) {
+        return text;
+    }
     let pairs = section_pairs(source, draft);
     if pairs.is_empty() {
         return align_block(source, draft);

@@ -1,12 +1,14 @@
 pub(crate) mod baseline;
 mod chrome;
 mod cover;
+mod cover_sync;
 mod dictionary;
 mod edits;
 mod focus;
 mod fonts;
 mod hanging;
 mod hints;
+mod lyrics;
 mod meter_grid;
 mod revisions;
 #[cfg(test)]
@@ -142,6 +144,7 @@ pub struct PoetApp {
     tabs: tabs::Documents,
     // Secondary column: the draft template until the first lyric, then the original.
     secondary_text: String,
+    lyrics: Option<lyrics::Search>,
     find: crate::find::DocumentFind,
     history: Option<history::History>,
     _history_temp: Option<tempfile::TempDir>,
@@ -430,6 +433,7 @@ impl PoetApp {
             document_title: session.document_title,
             right_chosen: session.right_chosen,
             secondary_text: session.original,
+            lyrics: None,
             editor_tab: if session.cover_mode {
                 EditorTab::Cover
             } else if session.meter_mode {
@@ -1339,8 +1343,7 @@ impl PoetApp {
             self.right_chosen = main_right;
         }
         if let Some(original) = original {
-            let before = std::mem::replace(&mut self.secondary_text, original);
-            previous.cover_edit = Some((before, self.secondary_text.clone()));
+            self.set_secondary(&mut previous, original);
         }
         self.replace_tagged_text(text);
         self.document_title = title;
@@ -2704,12 +2707,7 @@ impl PoetApp {
                     0.0
                 };
                 let preview = cover && self.original_is_primary();
-                let mut first_draft = if preview {
-                    self.secondary_text.clone()
-                } else {
-                    String::new()
-                };
-                let mut draft_cursor = None;
+                let mut secondary_edit = None;
                 let mut tag_change = None;
                 let pair = cover.then(|| {
                     let before = self.panels.cover_columns;
@@ -2749,28 +2747,13 @@ impl PoetApp {
                     .show(ui, |ui| {
                         ui.horizontal_top(|ui| {
                             if let Some(pair) = &pair {
-                                if preview {
-                                    draft_cursor = pair.show_secondary(
-                                        ui,
-                                        &mut first_draft,
-                                        editor_height,
-                                        &self.document_id,
-                                        &mut tag_change,
-                                    );
-                                } else if pair
-                                    .show_secondary(
-                                        ui,
-                                        &mut self.secondary_text,
-                                        editor_height,
-                                        &self.document_id,
-                                        &mut tag_change,
-                                    )
-                                    .is_some()
-                                {
-                                    self.autosave_due =
-                                        Some(Instant::now() + Duration::from_millis(800));
-                                    ctx.request_repaint();
-                                }
+                                secondary_edit = pair.show_secondary(
+                                    ui,
+                                    &mut self.secondary_text,
+                                    editor_height,
+                                    &self.document_id,
+                                    &mut tag_change,
+                                );
                             } else {
                                 ui.add_space(gutter);
                             }
@@ -3031,13 +3014,28 @@ impl PoetApp {
                 self.editor_scroll = scroll_output.state.offset.y;
                 if changed || self.document_title != previous_title {
                     let now = Instant::now();
-                    let coalesce = !pasted
+                    let tags_changed = tag_menu::tags_changed(&self.stress_text, &self.text);
+                    let mirrored = if cover && changed {
+                        edit.as_ref().and_then(|edit| {
+                            cover_sync::mirror(
+                                &self.stress_text,
+                                &self.text,
+                                &self.secondary_text,
+                                edit,
+                            )
+                        })
+                    } else {
+                        None
+                    };
+                    let separate = pasted || mirrored.is_some() || (cover && tags_changed);
+                    let coalesce = !separate
+                        && self.undo.last().is_some_and(|s| s.cover_edit.is_none())
                         && self.last_typing.is_some_and(|last| {
                             now.duration_since(last) < Duration::from_millis(650)
                         });
                     if !coalesce {
                         // stress_text still holds the pre-edit text until after_document_edit.
-                        self.push_undo(DocumentState {
+                        let mut previous = DocumentState {
                             cover_edit: None,
                             cover_position: None,
                             text: self.stress_text.clone(),
@@ -3045,11 +3043,31 @@ impl PoetApp {
                             rhyme_links: self.rhyme_links.clone(),
                             stress_marks: self.stress_marks.clone(),
                             meter_overrides: self.meter_overrides.clone(),
-                        });
+                        };
+                        if cover
+                            && tags_changed
+                            && self.last_typing.is_some()
+                            && self.undo.last().is_some_and(|s| {
+                                s.cover_edit.is_none()
+                                    && cover_sync::typed_tag(&s.text, &self.text, edit.as_ref())
+                            })
+                        {
+                            previous = self.undo.pop().unwrap();
+                        }
+                        if let Some(peer) = mirrored.or_else(|| {
+                            if tags_changed {
+                                self.missing_cover_template()
+                            } else {
+                                None
+                            }
+                        }) {
+                            self.set_secondary(&mut previous, peer);
+                        }
+                        self.push_undo(previous);
                     } else {
                         self.redo.clear();
                     }
-                    self.last_typing = if pasted { None } else { Some(now) };
+                    self.last_typing = (!separate).then_some(now);
                     let imported = if changed && pasted_accents {
                         let mut state =
                             egui::TextEdit::load_state(ctx, editor_id).unwrap_or_default();
@@ -3077,20 +3095,13 @@ impl PoetApp {
                         None
                     };
                     self.rebase_document_edit(imported, edit);
-                    if tag_menu::tags_changed(&self.stress_text, &self.text) {
+                    if tags_changed {
                         self.number_verses(ctx, editor_id);
                     }
                     self.finish_document_edit("Набор / вставка");
                 }
-                if let Some(cursor) = draft_cursor {
-                    if formatter::has_lyrics(&first_draft) {
-                        self.apply_columns(self.text.clone(), first_draft, true);
-                        self.requested_cursor = Some(cursor);
-                    } else {
-                        self.secondary_text = first_draft;
-                        self.save_layout();
-                    }
-                    ctx.request_repaint();
+                if let Some(change) = secondary_edit {
+                    self.edit_secondary(ctx, change);
                 }
                 if let Some(change) = tag_change {
                     self.change_tag(ctx, change, editor_id);
@@ -3118,10 +3129,6 @@ impl PoetApp {
 
     fn auxiliary_focused(&self, ctx: &egui::Context) -> bool {
         self.find.focused(ctx)
-            || ctx.memory(|m| {
-                m.has_focus(cover::original_id(&self.document_id))
-                    || m.has_focus(cover::draft_id(&self.document_id))
-            })
             || self.fonts.search_focused(ctx)
             || ctx.memory(|m| {
                 m.has_focus("rhyme_anchor".into()) || m.has_focus("dictionary_path".into())
@@ -3176,7 +3183,9 @@ impl eframe::App for PoetApp {
         if self.smoke_test {
             self.smoke_keyboard(input);
         }
-        self.tab_shortcuts(ctx, input);
+        if self.lyrics.is_none() {
+            self.tab_shortcuts(ctx, input);
+        }
     }
 
     fn persist_egui_memory(&self) -> bool {
@@ -3221,6 +3230,22 @@ impl eframe::App for PoetApp {
         if self.typing_due.is_some_and(|due| Instant::now() >= due) {
             self.flush_typing();
         }
+        if !self.smoke_test && self.autosave_due.is_some_and(|due| Instant::now() >= due) {
+            self.autosave_due = None;
+            if let Err(error) = storage::save_recovery(&self.recovery_session()) {
+                self.set_status(
+                    format!("Не удалось сохранить восстановление: {error}"),
+                    true,
+                );
+            }
+        }
+        if self.lyrics.is_some() {
+            if self.typing_due.is_some() || self.autosave_due.is_some() {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+            self.lyrics_frame(ctx);
+            return;
+        }
         self.tool_shortcuts(ctx);
         let auxiliary_focused = self.auxiliary_focused(ctx);
         if self.stress_due.is_some_and(|due| Instant::now() >= due) {
@@ -3243,15 +3268,6 @@ impl eframe::App for PoetApp {
         }
         if self.search_due.is_some_and(|due| Instant::now() >= due) {
             self.start_search(ctx);
-        }
-        if !self.smoke_test && self.autosave_due.is_some_and(|due| Instant::now() >= due) {
-            self.autosave_due = None;
-            if let Err(error) = storage::save_recovery(&self.recovery_session()) {
-                self.set_status(
-                    format!("Не удалось сохранить восстановление: {error}"),
-                    true,
-                );
-            }
         }
         if self.blocked() {
             self.decision_frame(ctx);

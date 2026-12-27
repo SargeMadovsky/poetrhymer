@@ -128,26 +128,50 @@ impl PoetApp {
             bytes,
             replacement,
         } = change;
-        let mut previous = self.snapshot();
-        let mut edit = None;
-        if editor == primary {
-            self.text.replace_range(bytes.clone(), &replacement);
-            edit = Some(edits::Edit {
-                end: bytes.start + replacement.len(),
-                old: bytes,
-            });
+        let (source, other) = if editor == primary {
+            (&self.text, &self.secondary_text)
         } else {
-            let before = self.secondary_text.clone();
-            self.secondary_text.replace_range(bytes, &replacement);
-            number_secondary(ctx, editor, &mut self.secondary_text);
-            previous.cover_edit = Some((before, self.secondary_text.clone()));
+            (&self.secondary_text, &self.text)
+        };
+        let mirrored = if self.editor_tab == EditorTab::Cover {
+            cover_sync::rename(source, &bytes, other, &replacement)
+        } else {
+            None
+        };
+        let changed = source[bytes.clone()] != replacement;
+        if !changed && mirrored.is_none() {
+            return;
+        }
+        let mut previous = self.snapshot();
+        if editor == primary {
+            if changed {
+                self.text.replace_range(bytes.clone(), &replacement);
+                self.rebase_document_edit(
+                    None,
+                    Some(edits::Edit {
+                        end: bytes.start + replacement.len(),
+                        old: bytes,
+                    }),
+                );
+                self.number_verses(ctx, editor);
+            }
+            if let Some(text) = mirrored.or_else(|| self.missing_cover_template()) {
+                self.set_secondary(&mut previous, text);
+            }
+        } else {
+            if changed {
+                let mut text = self.secondary_text.clone();
+                text.replace_range(bytes, &replacement);
+                number_secondary(ctx, editor, &mut text);
+                self.set_secondary(&mut previous, text);
+            }
+            if let Some(text) = mirrored {
+                self.replace_tagged_text(text);
+            }
         }
         self.push_undo(previous);
         self.last_typing = None;
-        self.rebase_document_edit(None, edit);
-        if editor == primary {
-            self.number_verses(ctx, editor);
-        }
+        ctx.request_repaint();
         self.finish_document_edit("Смена типа тега");
     }
 }
@@ -190,7 +214,7 @@ pub(super) fn prepare_delete(ctx: &egui::Context, id: egui::Id, text: &str) {
     }
 }
 
-fn select(ctx: &egui::Context, id: egui::Id, start: usize, len: usize) {
+pub(super) fn select(ctx: &egui::Context, id: egui::Id, start: usize, len: usize) {
     let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
     state.cursor.set_char_range(Some(CCursorRange::two(
         CCursor::new(start),
@@ -308,11 +332,12 @@ pub(super) fn show(
                         for &label in row {
                             let current = kind.to_lowercase() == label.to_lowercase();
                             if ui.selectable_label(current, label).clicked() {
-                                if current {
-                                    select(ctx, id, start, len);
-                                    continue;
-                                }
-                                let replacement = format!("[{label}]");
+                                // Selecting the current type can fix an older mismatched pair.
+                                let replacement = if current {
+                                    text[bytes.clone()].to_owned()
+                                } else {
+                                    format!("[{label}]")
+                                };
                                 select(ctx, id, start, replacement.chars().count());
                                 *change = Some(Change {
                                     editor: id,
