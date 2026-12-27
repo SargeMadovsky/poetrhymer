@@ -272,7 +272,7 @@ impl PoetApp {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.;
                     let width = ui.available_width() - 46.;
-                    let slot = (width / count as f32 - 4.).clamp(132., 224.);
+                    let slot = (width / count as f32 - 4.).clamp(132., 320.);
                     egui::ScrollArea::horizontal()
                         .max_width(width)
                         .auto_shrink([true, false])
