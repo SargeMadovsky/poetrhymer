@@ -9,7 +9,7 @@ impl PoetApp {
     // Handle Ctrl+Enter before either TextEdit or a focused grid button can consume Enter.
     pub(super) fn stress_shortcuts(&mut self, ctx: &egui::Context) {
         use egui::{Key, Modifiers};
-        if self.editor_tab == EditorTab::Format
+        if matches!(self.editor_tab, EditorTab::Format | EditorTab::Cover)
             || self.blocked()
             || ctx.memory(|m| m.any_popup_open())
         {

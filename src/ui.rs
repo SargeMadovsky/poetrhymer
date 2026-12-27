@@ -1,5 +1,6 @@
 pub(crate) mod baseline;
 mod chrome;
+mod cover;
 mod dictionary;
 mod edits;
 mod focus;
@@ -15,6 +16,8 @@ mod safety;
 #[cfg(feature = "smoke")]
 mod smoke;
 mod stress_keys;
+mod tabs;
+mod tag_menu;
 mod theme;
 mod verse_style;
 mod windows;
@@ -112,6 +115,7 @@ enum Background {
 }
 
 enum PendingAction {
+    CloseTab,
     New,
     Open(PathBuf),
     Close,
@@ -130,9 +134,14 @@ enum EditorTab {
     Format = 0,
     Stress = 1,
     Meter = 2,
+    Cover = 3,
 }
 
 pub struct PoetApp {
+    right_chosen: bool,
+    tabs: tabs::Documents,
+    // Secondary column: the draft template until the first lyric, then the original.
+    secondary_text: String,
     find: crate::find::DocumentFind,
     history: Option<history::History>,
     _history_temp: Option<tempfile::TempDir>,
@@ -172,7 +181,9 @@ pub struct PoetApp {
     stress_focus: bool,
     stress_origin: Option<stress_keys::GridOrigin>,
     text: String,
+    // Exact disk contents for conflict detection, plus decoded columns for UI comparisons.
     saved_text: Option<String>,
+    saved_cover: Option<storage::CoverFile>,
     saved_title: Option<String>,
     document_title: Option<String>,
     file_path: Option<PathBuf>,
@@ -264,6 +275,10 @@ impl PoetApp {
         let mut recovered = recovery.is_some();
         let default_folder = storage::default_dictionary_folder();
         let mut session = recovery.unwrap_or_else(|| storage::Session {
+            active_document: None,
+            other_tabs: Vec::new(),
+            active_tab: 0,
+            dirty: false,
             text: SAMPLE.to_owned(),
             document_title: None,
             dictionary_folder: default_folder.to_string_lossy().into_owned(),
@@ -278,6 +293,9 @@ impl PoetApp {
             stress_marks: Vec::new(),
             stress_mode: false,
             meter_mode: false,
+            cover_mode: false,
+            original: String::new(),
+            right_chosen: false,
             meter_overrides: Vec::new(),
         });
         #[cfg(feature = "smoke")]
@@ -323,6 +341,7 @@ impl PoetApp {
         let repaint = ctx.clone();
         let mut recovery_choice = None;
         let fallback_path = session.file_path.clone();
+        let mut conflicting_tab = None;
         let (history, document_id, file_path, history_error) =
             match history::History::open(history_path, move || repaint.request_repaint()) {
                 Ok((history, previous, warning)) => {
@@ -332,7 +351,33 @@ impl PoetApp {
                             payload.session.file_path.clone(),
                         )
                     } else if let Some((summary, snapshot)) = previous {
-                        if recovered
+                        // Switching tabs is not an edit. The latest revision can
+                        // belong to a background document, including after a crash.
+                        if let Some((index, draft)) = session
+                            .other_tabs
+                            .iter()
+                            .enumerate()
+                            .find(|(_, draft)| draft.id == summary.document)
+                        {
+                            if draft.snapshot.text != snapshot.text
+                                || draft.snapshot.title != snapshot.title
+                                || draft.path != summary.path
+                                || draft.snapshot.stress_marks != snapshot.stress_marks
+                                || draft.snapshot.meter_overrides != snapshot.meter_overrides
+                                || draft.snapshot.rhyme_links != snapshot.rhyme_links
+                            {
+                                conflicting_tab =
+                                    Some(index + usize::from(index >= session.active_tab));
+                                recovery_choice = Some((summary, snapshot));
+                            }
+                            (
+                                session
+                                    .active_document
+                                    .clone()
+                                    .unwrap_or_else(history::new_document),
+                                fallback_path.clone(),
+                            )
+                        } else if recovered
                             && (session.text != snapshot.text
                                 || session.document_title != snapshot.title
                                 || session.file_path != summary.path
@@ -363,6 +408,7 @@ impl PoetApp {
         }
         let (tx, rx) = mpsc::channel();
         let mut app = Self {
+            tabs: tabs::Documents::restore(session.other_tabs, session.active_tab),
             find: Default::default(),
             history,
             _history_temp: history_temp,
@@ -379,9 +425,14 @@ impl PoetApp {
             revision_layout: Default::default(),
             focus_mode: Default::default(),
             saved_text: Some(session.text.clone()),
+            saved_cover: None,
             saved_title: session.document_title.clone(),
             document_title: session.document_title,
-            editor_tab: if session.meter_mode {
+            right_chosen: session.right_chosen,
+            secondary_text: session.original,
+            editor_tab: if session.cover_mode {
+                EditorTab::Cover
+            } else if session.meter_mode {
                 EditorTab::Meter
             } else if session.stress_mode {
                 EditorTab::Stress
@@ -489,12 +540,25 @@ impl PoetApp {
             app.load_file_path(file_path);
             app.document_id = payload.document_id;
             app.saved_text = payload.saved_text;
+            // Reading today's TXT during a live restart would silently
+            // accept another editor's changes as our saved version.
+            app.refresh_cover_baseline(payload.saved_original.as_deref());
             app.saved_title = payload.saved_title;
             app.undo = payload.undo;
             app.redo = payload.redo;
             app.requested_cursor = payload.cursor;
         } else if recovered {
-            app.restore_recovered_document(app.snapshot(), file_path);
+            let mut state = app.snapshot();
+            storage::restore_cover_side(&mut state, &mut app.secondary_text, &mut app.right_chosen);
+            app.restore_recovered_document(state, file_path);
+            if session.dirty && !app.is_dirty() {
+                app.saved_text = None;
+                app.saved_cover = None;
+                app.confirm_recovered = app.file_path.is_some();
+            }
+        }
+        if let Some(index) = conflicting_tab {
+            app.activate_tab(index);
         }
         app.rhyme_links
             .retain(|link| link.matches_lines(&app.text, &app.parsed));
@@ -543,6 +607,7 @@ impl PoetApp {
                 session: self.recovery_session(),
                 document_id: self.document_id.clone(),
                 saved_text: self.saved_text.clone(),
+                saved_original: self.saved_cover.as_ref().map(|pair| pair.left.clone()),
                 saved_title: self.saved_title.clone(),
                 undo: self.undo.clone(),
                 redo: self.redo.clone(),
@@ -652,6 +717,10 @@ impl PoetApp {
 
     fn recovery_session(&self) -> storage::Session {
         storage::Session {
+            active_document: Some(self.document_id.clone()),
+            other_tabs: self.tabs.drafts(),
+            active_tab: self.tabs.active,
+            dirty: self.is_dirty(),
             text: self.text.clone(),
             document_title: self.document_title.clone(),
             dictionary_folder: self.dictionary_folder.clone(),
@@ -666,6 +735,9 @@ impl PoetApp {
             stress_marks: self.stress_marks.clone(),
             stress_mode: self.editor_tab == EditorTab::Stress,
             meter_mode: self.editor_tab == EditorTab::Meter,
+            cover_mode: self.editor_tab == EditorTab::Cover,
+            original: self.secondary_text.clone(),
+            right_chosen: self.right_chosen,
             meter_overrides: self.meter_overrides.clone(),
         }
     }
@@ -914,8 +986,22 @@ impl PoetApp {
         }
     }
 
+    fn refresh_cover_baseline(&mut self, saved_original: Option<&str>) {
+        self.saved_cover = storage::CoverFile::baseline(
+            self.file_path.as_deref(),
+            self.saved_text.as_deref(),
+            saved_original,
+        );
+    }
+
     fn is_dirty(&self) -> bool {
-        self.saved_text.as_deref() != Some(self.text.as_str())
+        if let Some(file) = &self.saved_cover {
+            return !file.matches(&self.text, &self.secondary_text, self.right_chosen)
+                || self.document_title != self.saved_title;
+        }
+        let (original, draft) = self.cover_texts();
+        (self.right_chosen && formatter::has_lyrics(draft))
+            || self.saved_text.as_deref() != Some(original)
             || self.document_title != self.saved_title
     }
 
@@ -1117,6 +1203,15 @@ impl PoetApp {
         imported: Option<stress::ImportedPaste>,
         edit: Option<edits::Edit>,
     ) {
+        self.rebase_document_edit(imported, edit);
+        self.finish_document_edit(reason);
+    }
+
+    fn rebase_document_edit(
+        &mut self,
+        imported: Option<stress::ImportedPaste>,
+        edit: Option<edits::Edit>,
+    ) {
         let exact = imported
             .as_ref()
             .map(stress::ImportedPaste::range)
@@ -1135,6 +1230,9 @@ impl PoetApp {
             &mut self.meter_overrides,
             exact,
         );
+    }
+
+    fn finish_document_edit(&mut self, reason: &str) {
         self.parsed = Arc::new(core::parse_lines(&self.text));
         self.stress_text = self.text.clone();
         self.stress_selected = None;
@@ -1164,6 +1262,8 @@ impl PoetApp {
 
     fn snapshot(&self) -> DocumentState {
         DocumentState {
+            cover_edit: None,
+            cover_position: None,
             text: self.text.clone(),
             title: self.document_title.clone(),
             rhyme_links: self.rhyme_links.clone(),
@@ -1198,25 +1298,65 @@ impl PoetApp {
         self.load_file_path(path);
         self.saved_text = storage::saved_text_after_recovery(&self.text, self.file_path.as_deref());
         self.saved_title = self.document_title.clone();
+        self.refresh_cover_baseline(None);
         self.confirm_recovered = self.file_path.is_some() && self.is_dirty();
     }
 
     fn format_document(&mut self) {
-        let formatted = formatter::format_paste(&self.text, true);
-        let title = formatted.title.or_else(|| self.document_title.clone());
-        if formatted.text == self.text && title == self.document_title {
-            self.set_status("Текст уже в обычном формате", false);
+        let (original, text, title, main_right) = if self.editor_tab == EditorTab::Cover {
+            let (left, right) = self.cover_texts();
+            let (source, draft) = formatter::format_cover(left, right);
+            if formatter::has_lyrics(&draft) {
+                (Some(source), draft, None, true)
+            } else {
+                (Some(draft), source, None, false)
+            }
+        } else {
+            let song = formatter::tag_song(&self.text, true);
+            (None, song.lines.join("\n"), song.title, self.right_chosen)
+        };
+        let title = title.or_else(|| self.document_title.clone());
+        let text = tag_menu::numbered(text);
+        let original = original
+            .map(tag_menu::numbered)
+            .filter(|source| source != &self.secondary_text);
+        if original.is_none()
+            && text == self.text
+            && title == self.document_title
+            && main_right == self.right_chosen
+        {
+            let message = if self.parsed.iter().any(|line| line.section.is_some()) {
+                "Новых секций не найдено"
+            } else {
+                "Не удалось определить припев. Укажите «Припев:» на отдельной строке."
+            };
+            self.set_status(message, false);
             return;
         }
-        let previous = self.snapshot();
-        self.text = formatted.text;
+        let mut previous = self.snapshot();
+        if main_right != self.right_chosen {
+            previous.cover_position = Some(self.right_chosen);
+            self.right_chosen = main_right;
+        }
+        if let Some(original) = original {
+            let before = std::mem::replace(&mut self.secondary_text, original);
+            previous.cover_edit = Some((before, self.secondary_text.clone()));
+        }
+        self.replace_tagged_text(text);
         self.document_title = title;
         self.push_undo(previous);
         self.last_typing = None;
-        self.after_document_change("Форматирование");
-        self.requested_cursor = Some(0);
+        self.after_document_change("Расстановка тегов");
+        if self.editor_tab != EditorTab::Cover {
+            self.requested_cursor = Some(0);
+        }
+        let sections = self
+            .parsed
+            .iter()
+            .filter(|line| line.section.is_some())
+            .count();
         self.set_status(
-            "Markdown преобразован в обычный текст. Ctrl+Z — отменить.",
+            format!("Секций в тексте — {sections}. Ctrl+Z — отменить."),
             false,
         );
     }
@@ -1229,11 +1369,27 @@ impl PoetApp {
         self.redo.clear();
     }
 
+    fn swap_undo_state(&mut self, mut state: DocumentState) -> DocumentState {
+        let mut current = self.snapshot();
+        if let Some(position) = state.cover_position.take() {
+            current.cover_position = Some(self.right_chosen);
+            self.right_chosen = position;
+        }
+        if let Some((before, after)) = state.cover_edit.take() {
+            // Never overwrite a new original pasted since the paired edit.
+            if self.secondary_text == after {
+                self.secondary_text = before.clone();
+                current.cover_edit = Some((after, before));
+            }
+        }
+        self.restore_snapshot(state);
+        current
+    }
+
     fn undo(&mut self) {
         if let Some(previous) = self.undo.pop() {
-            let current = self.snapshot();
+            let current = self.swap_undo_state(previous);
             self.redo.push(current);
-            self.restore_snapshot(previous);
             self.last_typing = None;
             self.after_document_change("Отмена");
             self.set_status("Изменение отменено", false);
@@ -1242,9 +1398,8 @@ impl PoetApp {
 
     fn redo(&mut self) {
         if let Some(next) = self.redo.pop() {
-            let current = self.snapshot();
+            let current = self.swap_undo_state(next);
             self.undo.push(current);
-            self.restore_snapshot(next);
             self.last_typing = None;
             self.after_document_change("Повтор");
             self.set_status("Изменение повторено", false);
@@ -1317,11 +1472,56 @@ impl PoetApp {
         }
     }
 
+    fn saving_cover(&self) -> bool {
+        // Keep existing projects editable even if the author clears the draft.
+        self.file_path.as_deref().is_some_and(storage::is_cover)
+            || (self.right_chosen && formatter::has_lyrics(&self.text))
+    }
+
+    fn cover_file(&self) -> storage::CoverFile {
+        let (left, right) = self.cover_texts();
+        storage::CoverFile {
+            left: left.into(),
+            right: right.into(),
+            title: self.document_title.clone(),
+            primary_left: self.original_is_primary(),
+        }
+    }
+
+    fn save_dialog_name(&self, cover: bool) -> PathBuf {
+        let mut name = self
+            .file_path
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let title = formatter::draft_title(self.document_title.as_deref(), &self.text);
+                formatter::suggested_filename(title).into()
+            });
+        if cover {
+            name.set_extension("cover");
+        }
+        name
+    }
+
     fn save(&mut self, save_as: bool) -> bool {
-        let default_filename = formatter::suggested_filename(self.document_title.as_deref());
+        let cover = self.saving_cover();
         let path = if save_as || self.file_path.is_none() {
-            rfd::FileDialog::new()
-                .set_title("Сохранить текст")
+            let name = self.save_dialog_name(cover);
+            let dialog = if cover {
+                rfd::FileDialog::new()
+                    .set_title(if self.cover_texts().0.trim().is_empty() {
+                        "Сохранить кавер"
+                    } else {
+                        "Сохранить кавер и оригинал TXT рядом"
+                    })
+                    .add_filter("Кавер Poetrhymer", &["cover"])
+            } else {
+                rfd::FileDialog::new()
+                    .set_title("Сохранить текст")
+                    .add_filter("Текст UTF-8", &["txt"])
+            };
+            dialog
                 .set_directory(
                     self.file_path
                         .as_deref()
@@ -1331,23 +1531,39 @@ impl PoetApp {
                         .filter(|path| path.is_dir())
                         .unwrap_or_else(storage::documents_directory),
                 )
-                .add_filter("Текст UTF-8", &["txt"])
-                .set_file_name(
-                    self.file_path
-                        .as_ref()
-                        .and_then(|path| path.file_name())
-                        .and_then(|name| name.to_str())
-                        .unwrap_or(default_filename.as_str()),
-                )
+                .set_file_name(name.to_string_lossy())
                 .save_file()
         } else {
             self.file_path.clone()
         };
-        let Some(path) = path else { return false };
+        let Some(mut path) = path else { return false };
+        if !cover
+            && path.extension().is_none()
+            && (self.editor_tab == EditorTab::Cover || !self.secondary_text.is_empty())
+        {
+            path.set_extension("txt");
+        }
         self.save_to(path)
     }
 
-    fn save_to(&mut self, path: PathBuf) -> bool {
+    fn save_to(&mut self, mut path: PathBuf) -> bool {
+        if self.saving_cover() && !storage::is_cover(&path) {
+            if path
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("txt") || s.eq_ignore_ascii_case("md"))
+            {
+                path.set_extension("cover");
+            } else {
+                path.as_mut_os_string().push(".cover");
+            }
+        }
+        if self.tabs.contains(&path).is_some() {
+            self.set_status(
+                "Этот файл открыт в другой вкладке. Выберите другое имя.",
+                true,
+            );
+            return false;
+        }
         let current = self.file_path.as_ref() == Some(&path);
         if self.confirm_recovered && current {
             self.save_conflict = Some((path, self.saved_text.clone()));
@@ -1362,17 +1578,56 @@ impl PoetApp {
     }
 
     fn save_checked(&mut self, path: PathBuf, expected: Option<&str>) -> bool {
-        match storage::save_document(&path, &self.text, expected) {
+        let cover = storage::is_cover(&path);
+        if self.saving_cover() && !cover {
+            self.set_status("Выберите имя файла кавера с расширением .cover", true);
+            return false;
+        }
+        let file = cover.then(|| self.cover_file());
+        let raw = match &file {
+            Some(data) => data.right.clone(),
+            None => self.cover_texts().0.to_owned(),
+        };
+        let result = if let Some(data) = &file {
+            let txt = path.with_extension("txt");
+            let previous = if self.file_path.as_ref() == Some(&path) {
+                self.saved_cover.as_ref().map(|file| file.left.as_str())
+            } else if self.file_path.as_ref() == Some(&txt) && !self.confirm_recovered {
+                self.saved_text.as_deref()
+            } else {
+                None
+            };
+            storage::save_cover_pair(
+                &path,
+                data,
+                expected,
+                previous,
+                self.tabs.contains(&txt).is_some(),
+            )
+        } else {
+            storage::save_document(&path, &raw, expected)
+        };
+        match result {
             Ok(()) => {
                 self.last_document_folder = path.parent().map(std::path::Path::to_owned);
                 self.file_path = Some(path);
                 self.saved_at = Some(SystemTime::now());
                 self.confirm_recovered = false;
-                self.saved_text = Some(self.text.clone());
+                self.saved_text = Some(raw);
+                self.saved_cover = file;
                 self.saved_title = self.document_title.clone();
                 self.record_revision("Сохранение файла");
                 self.autosave_due = Some(Instant::now() + Duration::from_millis(800));
-                self.set_status("Текст сохранён", false);
+                self.set_status(
+                    if cover && !self.cover_texts().0.trim().is_empty() {
+                        "Оригинал сохранён в .txt, кавер — рядом в .cover"
+                    } else if cover {
+                        "Кавер сохранён в .cover"
+                    } else {
+                        "Текст сохранён"
+                    },
+                    false,
+                );
                 true
             }
             Err(storage::SaveError::Changed(disk)) => {
@@ -1387,7 +1642,12 @@ impl PoetApp {
     }
 
     fn request_action(&mut self, action: PendingAction, ctx: &egui::Context) {
-        if self.is_dirty() {
+        if self.is_dirty()
+            && matches!(
+                action,
+                PendingAction::CloseTab | PendingAction::Close | PendingAction::Restart
+            )
+        {
             self.pending_action = Some(action);
         } else {
             self.execute_action(action, ctx);
@@ -1399,8 +1659,13 @@ impl PoetApp {
         match action {
             PendingAction::Restart => self.start_restart(ctx),
             PendingAction::Close => self.finish_close(ctx),
-            PendingAction::New => self.replace_document(String::new(), None),
+            PendingAction::CloseTab => self.close_tab(),
+            PendingAction::New => {
+                self.park_tab();
+                self.replace_document(String::new(), None);
+            }
             PendingAction::CopyRevision(snapshot) => {
+                self.park_tab();
                 self.replace_document(snapshot.text.clone(), None);
                 self.restore_snapshot(snapshot);
                 self.saved_text = None;
@@ -1411,6 +1676,11 @@ impl PoetApp {
                     false,
                 );
             }
+            PendingAction::Open(path) if self.activate_path(&path) => {
+                if storage::is_cover(&path) {
+                    self.switch_tab(EditorTab::Cover);
+                }
+            }
             PendingAction::Open(path) => match storage::read_text(&path) {
                 Ok(text) => self.begin_open(path, text),
                 Err(error) => self.set_status(error, true),
@@ -1419,6 +1689,8 @@ impl PoetApp {
     }
 
     fn replace_document(&mut self, text: String, path: Option<PathBuf>) {
+        self.saved_cover = None;
+        self.right_chosen = false;
         self.auto_rhymes = None;
         self.confirm_recovered = false;
         self.fallback_revision = None;
@@ -1447,7 +1719,8 @@ impl PoetApp {
 
     fn open(&mut self, ctx: &egui::Context) {
         if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Текст UTF-8", &["txt", "md"])
+            .add_filter("Тексты и каверы", &["txt", "md", "cover"])
+            .add_filter("Кавер Poetrhymer", &["cover"])
             .pick_file()
         {
             self.request_action(PendingAction::Open(path), ctx);
@@ -1493,6 +1766,10 @@ impl PoetApp {
                                 let title = RichText::new(name)
                                     .font(title_font.clone())
                                     .color(colors.ink);
+                                if self.right_chosen {
+                                    ui.label(RichText::new("КАВЕР").size(12.).strong().color(colors.accent))
+                                        .on_hover_text("Основной текст — ваша версия. Оригинал доступен в режиме «Кавер».");
+                                }
                                 toolbar_title(ui, title, self.file_path.as_deref(), extra_height);
                                 if self.is_dirty() {
                                     ui.label(RichText::new("•").color(colors.accent));
@@ -1646,7 +1923,7 @@ impl PoetApp {
         self.stress_analysis = None;
         self.meter_analysis = None;
         self.stress_loading = false;
-        self.stress_due = (self.editor_tab != EditorTab::Format)
+        self.stress_due = matches!(self.editor_tab, EditorTab::Stress | EditorTab::Meter)
             .then(|| Instant::now() + Duration::from_millis(80));
     }
 
@@ -1797,7 +2074,7 @@ impl PoetApp {
         let colors = colors_for(ctx);
         let Some(start) = self
             .stress_selected
-            .filter(|_| self.editor_tab != EditorTab::Format)
+            .filter(|_| matches!(self.editor_tab, EditorTab::Stress | EditorTab::Meter))
         else {
             return;
         };
@@ -2166,6 +2443,11 @@ impl PoetApp {
         if self.focus_mode.active {
             self.focus_feedback(ctx);
         } else {
+            self.document_strip(ctx);
+            if self.blocked() {
+                ctx.request_repaint();
+                return;
+            }
             self.toolbar(ctx);
             if self.blocked() || self.allow_close || self.focus_mode.active {
                 ctx.request_repaint();
@@ -2222,13 +2504,23 @@ impl PoetApp {
                 } else {
                     None
                 };
+                if self.editor_tab == EditorTab::Cover {
+                    self.cover_controls(ui);
+                }
                 if ui.cursor().top() > ui.max_rect().top() {
                     ui.add_space(16.0);
                 }
-                let editor_id = ui.make_persistent_id("poem_text");
+                let editor_id = ui.make_persistent_id(("poem_text", &self.document_id));
+                if self.tabs.focus {
+                    self.tabs.focus = false;
+                    ctx.memory_mut(|m| m.request_focus(editor_id));
+                }
                 self.poem_editor_id = Some(editor_id);
                 if let Some(cursor) = self.requested_cursor.take() {
                     focus_poem_cursor(ctx, editor_id, cursor);
+                }
+                if self.editor_tab == EditorTab::Cover {
+                    self.paste_original(ctx, editor_id);
                 }
                 let previous_title = self.document_title.clone();
                 #[cfg(feature = "smoke")]
@@ -2272,10 +2564,12 @@ impl PoetApp {
                             .retain(|event| !matches!(event, egui::Event::Copy));
                         input.events.len() < previous_len
                     });
-                let mut pasted = false;
+                let mut pasted =
+                    self.editor_tab == EditorTab::Cover && self.prepare_cover_paste(ctx, editor_id);
                 let mut pasted_accents = false;
                 let mut paste_bytes = None;
                 if editor_focused
+                    && self.editor_tab != EditorTab::Cover
                     && ctx.input(|input| {
                         input
                             .events
@@ -2402,25 +2696,88 @@ impl PoetApp {
                 let mut changed = false;
                 let mut edit = None;
                 let padding = ui.spacing().button_padding;
-                let show_numbers = !self.focus_mode.active || inline_meter;
+                let cover = tab == EditorTab::Cover;
+                let show_numbers = !cover && (!self.focus_mode.active || inline_meter);
                 let gutter = if show_numbers {
                     (LINE_NUMBER_GUTTER - padding.x).max(0.0)
                 } else {
                     0.0
+                };
+                let preview = cover && self.original_is_primary();
+                let mut first_draft = if preview {
+                    self.secondary_text.clone()
+                } else {
+                    String::new()
+                };
+                let mut draft_cursor = None;
+                let mut tag_change = None;
+                let pair = cover.then(|| {
+                    let before = self.panels.cover_columns;
+                    let pair = cover::Pair::new(
+                        ui,
+                        &self.text,
+                        &self.secondary_text,
+                        if preview {
+                            cover::Column::Original
+                        } else {
+                            cover::Column::Cover
+                        },
+                        self.panels.cover_first,
+                        &mut self.panels.cover_columns,
+                        &mut layouter,
+                    );
+                    if self.panels.cover_columns != before {
+                        self.autosave_due = Some(Instant::now() + Duration::from_millis(800));
+                    }
+                    pair
+                });
+                let mut layouter = |ui: &egui::Ui, text: &str, width: f32| {
+                    if let Some(pair) = &pair {
+                        if pair.primary.text() == text {
+                            return pair.primary.clone();
+                        }
+                    }
+                    layouter(ui, text, width)
                 };
                 let editor_width = (ui.available_width() - gutter - 2.0 * padding.x).max(80.0);
                 // Keep blank space clickable without scrolling a short poem past its last line.
                 let editor_height = ui.available_height().floor();
                 let mut meter_hit = None;
                 let scroll_output = egui::ScrollArea::new([inline_meter, true])
-                    .id_salt("poem_scroll")
+                    .id_salt(("poem_scroll", &self.document_id))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.horizontal_top(|ui| {
-                            ui.add_space(gutter);
+                            if let Some(pair) = &pair {
+                                if preview {
+                                    draft_cursor = pair.show_secondary(
+                                        ui,
+                                        &mut first_draft,
+                                        editor_height,
+                                        &self.document_id,
+                                        &mut tag_change,
+                                    );
+                                } else if pair
+                                    .show_secondary(
+                                        ui,
+                                        &mut self.secondary_text,
+                                        editor_height,
+                                        &self.document_id,
+                                        &mut tag_change,
+                                    )
+                                    .is_some()
+                                {
+                                    self.autosave_due =
+                                        Some(Instant::now() + Duration::from_millis(800));
+                                    ctx.request_repaint();
+                                }
+                            } else {
+                                ui.add_space(gutter);
+                            }
                             let command_start = ctx.output(|output| output.commands.len());
                             let meter_view = inline_meter
                                 .then(|| meter_grid::View::begin(ui, self.meter_symbols));
+                            tag_menu::prepare_delete(ctx, editor_id, &self.text);
                             let output = multiline_input(
                                 ui,
                                 &mut edits::Buffer {
@@ -2430,7 +2787,9 @@ impl PoetApp {
                             )
                             .id(editor_id)
                             .font(verse_font(21.0))
-                            .desired_width(if inline_meter {
+                            .desired_width(if let Some(pair) = &pair {
+                                pair.width
+                            } else if inline_meter {
                                 editor_width
                             } else {
                                 f32::INFINITY
@@ -2438,7 +2797,13 @@ impl PoetApp {
                             .desired_rows(1)
                             .min_size(egui::vec2(0.0, editor_height))
                             .frame(false)
-                            .hint_text("[Куплет 1]\nНачните писать или вставьте заготовку…")
+                            .hint_text(if preview {
+                                "Вставьте оригинал…"
+                            } else if cover {
+                                "Напишите свою версию…"
+                            } else {
+                                "[Куплет 1]\nНачните писать или вставьте заготовку…"
+                            })
                             .layouter(&mut layouter)
                             .show(ui);
                             ctx.accesskit_node_builder(editor_id, |node| {
@@ -2633,7 +2998,11 @@ impl PoetApp {
                                 }
                             }
                             changed = output.response.changed();
-                            if output.response.clicked() && !output.response.double_clicked() {
+                            if tag_menu::show(ui, &output, &self.text, &mut tag_change) {
+                                self.last_typing = None;
+                                self.stress_selected = None;
+                            } else if output.response.clicked() && !output.response.double_clicked()
+                            {
                                 if let Some(pos) = output.response.interact_pointer_pos() {
                                     let cursor =
                                         output.galley.cursor_from_pos(pos - output.galley_pos);
@@ -2669,6 +3038,8 @@ impl PoetApp {
                     if !coalesce {
                         // stress_text still holds the pre-edit text until after_document_edit.
                         self.push_undo(DocumentState {
+                            cover_edit: None,
+                            cover_position: None,
                             text: self.stress_text.clone(),
                             title: previous_title,
                             rhyme_links: self.rhyme_links.clone(),
@@ -2705,7 +3076,24 @@ impl PoetApp {
                     } else {
                         None
                     };
-                    self.after_document_edit("Набор / вставка", imported, edit);
+                    self.rebase_document_edit(imported, edit);
+                    if tag_menu::tags_changed(&self.stress_text, &self.text) {
+                        self.number_verses(ctx, editor_id);
+                    }
+                    self.finish_document_edit("Набор / вставка");
+                }
+                if let Some(cursor) = draft_cursor {
+                    if formatter::has_lyrics(&first_draft) {
+                        self.apply_columns(self.text.clone(), first_draft, true);
+                        self.requested_cursor = Some(cursor);
+                    } else {
+                        self.secondary_text = first_draft;
+                        self.save_layout();
+                    }
+                    ctx.request_repaint();
+                }
+                if let Some(change) = tag_change {
+                    self.change_tag(ctx, change, editor_id);
                 }
                 if copy_with_stress {
                     self.copy_stress(ctx);
@@ -2730,6 +3118,10 @@ impl PoetApp {
 
     fn auxiliary_focused(&self, ctx: &egui::Context) -> bool {
         self.find.focused(ctx)
+            || ctx.memory(|m| {
+                m.has_focus(cover::original_id(&self.document_id))
+                    || m.has_focus(cover::draft_id(&self.document_id))
+            })
             || self.fonts.search_focused(ctx)
             || ctx.memory(|m| {
                 m.has_focus("rhyme_anchor".into()) || m.has_focus("dictionary_path".into())
@@ -2745,7 +3137,13 @@ impl PoetApp {
         egui::Modal::new("save_changes".into()).show(ctx,|ui| {
                 ui.heading("Сохранить изменения?");
                 if self.status_is_error {ui.colored_label(colors.error,&self.status);}
-                ui.label("В тексте есть несохранённые изменения.");
+                ui.label(self.tab_name(self.tabs.active));
+                if self.saving_cover() && !self.cover_texts().0.trim().is_empty() {
+                    ui.label("Оригинал сохранится в .txt, а текст кавера — в .cover рядом с ним.");
+                }
+                if !matches!(self.pending_action, Some(PendingAction::CloseTab)) && self.tabs.active_count() > 1 {
+                    ui.label("Все открытые вкладки останутся в локальной сессии.");
+                }
                 if matches!(self.pending_action, Some(PendingAction::Restart)) {
                     ui.label("Без сохранения файл не изменится; текущие правки будут перенесены в новую копию редактора.");
                 }

@@ -363,6 +363,8 @@ impl PoetApp {
                     != serde_json::to_value(&expected.session).unwrap()
                     || (ctx.theme() == egui::Theme::Light) != expected.session.light_theme
                     || self.saved_text != expected.saved_text
+                    || self.saved_cover.as_ref().map(|pair| &pair.left)
+                        != expected.saved_original.as_ref()
                     || self.saved_title != expected.saved_title
                     || self.document_id != expected.document_id
                     || self.requested_cursor != expected.cursor
@@ -376,6 +378,7 @@ impl PoetApp {
                         session: self.recovery_session(),
                         document_id: self.document_id.clone(),
                         saved_text: self.saved_text.clone(),
+                        saved_original: self.saved_cover.as_ref().map(|pair| pair.left.clone()),
                         saved_title: self.saved_title.clone(),
                         undo: self.undo.clone(),
                         redo: self.redo.clone(),
@@ -460,6 +463,7 @@ impl PoetApp {
                     session: self.recovery_session(),
                     document_id: self.document_id.clone(),
                     saved_text: self.saved_text.clone(),
+                    saved_original: self.saved_cover.as_ref().map(|pair| pair.left.clone()),
                     saved_title: self.saved_title.clone(),
                     undo: self.undo.clone(),
                     redo: self.redo.clone(),
@@ -653,7 +657,9 @@ impl PoetApp {
             let _ = std::fs::create_dir_all(&directory);
             let report = match result {
                 Ok(()) => {
-                    if std::env::args().any(|arg| arg == "--smoke-files") {
+                    if std::env::args().any(|arg| arg == "--smoke-cover") {
+                        "PASS: separate UTF-8 files, reopened cover and screenshot".into()
+                    } else if std::env::args().any(|arg| arg == "--smoke-files") {
                         "PASS: opened/recovered file saving, save-as, repeated save and failed write handling".into()
                     } else if std::env::args().any(|arg| arg == "--smoke-dictionary-cache") {
                         "PASS: loaded complete cached dictionary on second launch, search and replace".into()
@@ -707,6 +713,40 @@ impl PoetApp {
         }
         if self.smoke_started.elapsed() > Duration::from_secs(60) {
             finish(ctx, Err("test timed out".into()));
+            return;
+        }
+        if self.smoke_stage == 0 && std::env::args().any(|arg| arg == "--smoke-cover") {
+            let result = (|| -> Result<(), String> {
+                let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+                let txt = dir.path().join("Утренний свет.txt");
+                let path = txt.with_extension("cover");
+                let original="[Куплет 1]\nГорят в окнах огни,\nНа крыше тает снег.\n[Припев]\nСветлая дорога, белая берёза,\nСолнце на ладони, утро в окне.\n[Куплет 2]\nПлывут по небу тени,\nГудит ночной трамвай.";
+                let draft="[Куплет 1]\nСветает за окном,\nВстаёт с реки туман.\n[Припев]\nДальний берег манит,\nВетер в поле дышит,\nЧайка над водою,\nСвет на реке.\n[Куплет 2]\nВдали белеет парус,\nИ берег всё видней.";
+                self.replace_document(original.into(), None);
+                self.apply_columns(original.into(), draft.into(), true);
+                if !self.save_to(txt.clone())
+                    || storage::read_text(&txt)? != original
+                    || storage::read_text(&path)? != draft
+                {
+                    return Err("cover files do not match their respective columns".into());
+                }
+                self.replace_document(String::new(), None);
+                self.begin_open(path.clone(), storage::read_text(&path)?);
+                if self.cover_texts() != (original, draft)
+                    || self.editor_tab != EditorTab::Cover
+                    || self.is_dirty()
+                {
+                    return Err("cover did not reopen both columns".into());
+                }
+                Ok(())
+            })();
+            if let Err(error) = result {
+                finish(ctx, Err(error));
+                return;
+            }
+            self.smoke_stage = 2;
+            self.smoke_started = Instant::now();
+            ctx.request_repaint();
             return;
         }
         if let Some(error) = &self.dictionary_error {
@@ -1434,6 +1474,8 @@ impl PoetApp {
                 title: None,
                 rhyme_links: vec![],
                 stress_marks: vec![],
+                cover_edit: None,
+                cover_position: None,
                 meter_overrides: vec![],
             });
             self.stress_analysis = Some(Arc::new(stress::analyze(

@@ -38,6 +38,7 @@ impl PoetApp {
         self.recent_files.retain(|p| p != &path);
         self.recent_files.insert(0, path.clone());
         self.recent_files.truncate(5);
+        self.park_tab();
         self.replace_document(text, Some(path));
         if let Some(state) = state {
             self.restore_snapshot(state);
@@ -46,7 +47,99 @@ impl PoetApp {
         self.record_revision("Открытие файла");
     }
 
+    pub(super) fn load_sibling_cover(&mut self) {
+        // Never replace an in-progress draft, even if a project appeared
+        // on disk after the user started writing.
+        if self.right_chosen || !self.secondary_text.is_empty() {
+            return;
+        }
+        let Some(txt) = self.file_path.as_deref().filter(|p| {
+            p.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
+        }) else {
+            return;
+        };
+        let path = txt.with_extension("cover");
+        if self.activate_path(&path) {
+            return;
+        }
+        match path.try_exists() {
+            Ok(false) => return,
+            Err(error) => {
+                self.set_status(format!("Не удалось проверить файл кавера: {error}"), true);
+                return;
+            }
+            Ok(true) => {}
+        }
+        match storage::read_text(&path) {
+            Ok(raw) => self.open_cover(path, raw, true),
+            Err(error) => self.set_status(error, true),
+        }
+    }
+
+    fn open_cover(&mut self, path: PathBuf, raw: String, from_txt: bool) {
+        // Decode before switching documents so a broken sibling leaves
+        // the TXT and its undo history intact.
+        // On switching from TXT, compare against the version originally
+        // opened, never a newer disk version that could mask an external edit.
+        let opened_txt = if from_txt {
+            self.saved_text.as_deref()
+        } else {
+            None
+        };
+        let file = match storage::CoverFile::load(&path, &raw, opened_txt) {
+            Ok(file) => file,
+            Err(error) => {
+                self.set_status(error, true);
+                return;
+            }
+        };
+        let (left, title) = if from_txt {
+            self.flush_typing();
+            self.reset_tab_view();
+            (
+                std::mem::take(&mut self.text),
+                self.document_title.clone().or_else(|| file.title.clone()),
+            )
+        } else {
+            self.recent_files.retain(|p| p != &path);
+            self.recent_files.insert(0, path.clone());
+            self.recent_files.truncate(5);
+            self.park_tab();
+            (file.left.clone(), file.title.clone())
+        };
+        let different = left != file.left;
+        let (main, secondary) = if file.primary_left {
+            (left, file.right.clone())
+        } else {
+            (file.right.clone(), left)
+        };
+        self.replace_document(main, Some(path));
+        self.secondary_text = secondary;
+        self.right_chosen = !file.primary_left;
+        self.document_title = title;
+        self.saved_title.clone_from(&self.document_title);
+        self.saved_text = Some(raw);
+        self.saved_cover = Some(file);
+        self.editor_tab = EditorTab::Cover;
+        self.record_revision("Открытие кавера");
+        self.set_status(
+            if different {
+                "Кавер загружен. В оригинале сохранены ваши правки из открытого TXT."
+            } else if from_txt {
+                "Загружен одноимённый кавер."
+            } else {
+                "Кавер открыт"
+            },
+            false,
+        );
+    }
+
     pub(super) fn begin_open(&mut self, path: PathBuf, text: String) {
+        if storage::is_cover(&path) {
+            self.open_cover(path, text, false);
+            return;
+        }
         if let Some(h) = &self.history {
             match h.request_metadata(path.clone(), text.clone()) {
                 Ok(reply) => self.opening = Some(Opening { path, text, reply }),
@@ -223,11 +316,19 @@ impl PoetApp {
             egui::Modal::new("external_change".into()).show(ctx, |ui| {
                 ui.heading("Подтвердите версию файла");
                 ui.label(path.display().to_string());
+                let disk = storage::CoverFile::baseline(Some(&path), expected.as_deref(), None)
+                    .map(|file| file.comparison());
+                let current = storage::is_cover(&path).then(|| self.cover_file().comparison());
                 compare(
                     ui,
                     [
-                        ("В редакторе", &self.text),
-                        ("На диске", expected.as_deref().unwrap_or("Файл удалён")),
+                        ("В редакторе", current.as_deref().unwrap_or(&self.text)),
+                        (
+                            "На диске",
+                            disk.as_deref()
+                                .or(expected.as_deref())
+                                .unwrap_or("Файл удалён"),
+                        ),
                     ],
                 );
                 ui.horizontal(|ui| {
@@ -298,6 +399,63 @@ impl PoetApp {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn document_session_preserves_order_active_tab_and_each_draft() {
+        let ctx = egui::Context::default();
+        let mut app = PoetApp::new(&ctx, None);
+        app.replace_document(String::new(), None);
+        app.text = "Черновик".into();
+        app.secondary_text = "Оригинал".into();
+        app.editor_tab = EditorTab::Cover;
+        app.after_document_change("Правка");
+        let id = app.document_id.clone();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("стих.txt");
+        fs::write(&file, "На диске").unwrap();
+        app.finish_open(file.clone(), "На диске".into(), None);
+        assert!(app.secondary_text.is_empty());
+        app.text = "Изменено".into();
+        app.after_document_change("Правка");
+        app.request_action(PendingAction::New, &ctx);
+        assert!(!app.save_to(file.clone()));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "На диске");
+        app.request_action(PendingAction::Open(file.clone()), &ctx);
+        assert_eq!(app.tabs.active_count(), 3);
+        assert_eq!(app.tabs.active, 1);
+        assert_eq!(app.text, "Изменено");
+        app.finish_close(&ctx);
+        app.closing.take().unwrap().recv().unwrap().unwrap();
+        drop(app);
+        let mut app = PoetApp::new(&ctx, None);
+        assert!(!app.blocked());
+        assert_eq!(app.tabs.active, 1);
+        assert_eq!(app.text, "Изменено");
+        assert!(app.is_dirty() && app.confirm_recovered);
+        app.activate_tab(0);
+        assert_eq!(app.document_id, id);
+        assert_eq!(app.text, "Черновик");
+        assert_eq!(app.secondary_text, "Оригинал");
+        assert!(app.editor_tab == EditorTab::Cover && app.is_dirty());
+        app.activate_tab(2);
+        assert!(app.text.is_empty() && !app.is_dirty());
+        app.request_action(PendingAction::CloseTab, &ctx);
+        assert_eq!(app.text, "Изменено");
+        app.request_action(PendingAction::CloseTab, &ctx);
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(input, |ctx| app.decision_frame(ctx));
+        assert!(!app.blocked());
+        assert_eq!(app.tabs.active_count(), 2);
+        assert_eq!(app.text, "Изменено");
+        assert_eq!(fs::read_to_string(file).unwrap(), "На диске");
+    }
 
     #[test]
     fn interrupted_history_and_recovery_keep_both_versions_and_require_a_choice() {

@@ -15,6 +15,11 @@ use sha2::{Digest, Sha256};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Snapshot {
+    // Only populated on undo/redo entries for a paired cover edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_edit: Option<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_position: Option<bool>,
     pub text: String,
     pub title: Option<String>,
     pub rhyme_links: Vec<crate::core::RhymeLink>,
@@ -451,6 +456,8 @@ mod tests {
     use super::*;
     fn snapshot(text: &str) -> Snapshot {
         Snapshot {
+            cover_edit: None,
+            cover_position: None,
             text: text.into(),
             title: Some("Песня".into()),
             rhyme_links: vec![],

@@ -14,6 +14,9 @@ pub struct Payload {
     pub session: crate::storage::Session,
     pub document_id: String,
     pub saved_text: Option<String>,
+    // A plain .cover no longer contains the saved TXT baseline.
+    #[serde(default)]
+    pub saved_original: Option<String>,
     pub saved_title: Option<String>,
     pub undo: Vec<crate::history::Snapshot>,
     pub redo: Vec<crate::history::Snapshot>,
@@ -278,7 +281,7 @@ mod tests {
         Payload {
             session: serde_json::from_value(serde_json::json!({"text":"Несохранённый стих\n", "dictionary_folder":"", "file_path":"C:/lyrics/песня.txt"})).unwrap(),
             document_id: "same-document".into(), saved_text: Some("Исходник\n".into()),
-            saved_title: None, undo: vec![], redo: vec![], cursor: Some(7),
+            saved_original: Some("Первоначальная версия".into()), saved_title: None, undo: vec![], redo: vec![], cursor: Some(7),
         }
     }
 
@@ -306,6 +309,8 @@ mod tests {
                 title: None,
                 rhyme_links: vec![],
                 stress_marks: vec![],
+                cover_edit: None,
+                cover_position: None,
                 meter_overrides: vec![],
             })
             .collect();
@@ -331,6 +336,7 @@ mod tests {
         assert_eq!(restored.session.text, payload.session.text);
         assert_eq!(restored.session.file_path, payload.session.file_path);
         assert_eq!(restored.saved_text, payload.saved_text);
+        assert_eq!(restored.saved_original, payload.saved_original);
         assert_ne!(
             restored.saved_text.as_deref(),
             Some(restored.session.text.as_str())

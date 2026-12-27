@@ -23,10 +23,11 @@ pub(super) fn outline_slot(ctx: &egui::Context) -> f32 {
         .clamp(*OUTLINE_RANGE.start(), *OUTLINE_RANGE.end())
 }
 
-const MODES: [(EditorTab, &str); 3] = [
+const MODES: [(EditorTab, &str); 4] = [
     (EditorTab::Format, "Форматирование"),
     (EditorTab::Stress, "Ударения"),
     (EditorTab::Meter, "Размер"),
+    (EditorTab::Cover, "Кавер"),
 ];
 
 impl PoetApp {
@@ -37,15 +38,41 @@ impl PoetApp {
         }
         input.events.retain(|event| {
             if let egui::Event::Key {
-                key: egui::Key::Tab,
+                key,
                 pressed: true,
+                repeat,
                 modifiers,
                 ..
             } = event
             {
-                if modifiers.command && !modifiers.alt {
-                    let step = if modifiers.shift { MODES.len() - 1 } else { 1 };
-                    self.switch_tab(MODES[(self.editor_tab as usize + step) % MODES.len()].0);
+                if modifiers.command
+                    && !modifiers.alt
+                    && !self.blocked()
+                    && self.restart_state.is_none()
+                {
+                    use egui::Key;
+                    let count = self.tabs.active_count();
+                    match key {
+                        Key::W | Key::T | Key::N if *repeat => return false,
+                        Key::T | Key::N if !modifiers.shift => {
+                            self.request_action(PendingAction::New, ctx)
+                        }
+                        Key::W if !modifiers.shift => {
+                            self.request_action(PendingAction::CloseTab, ctx)
+                        }
+                        Key::Tab if count > 1 => {
+                            let step = if modifiers.shift { count - 1 } else { 1 };
+                            self.activate_tab((self.tabs.active + step) % count);
+                        }
+                        Key::Tab | Key::PageUp | Key::PageDown => {
+                            let back = *key == Key::PageUp || (*key == Key::Tab && modifiers.shift);
+                            let step = if back { MODES.len() - 1 } else { 1 };
+                            self.switch_tab(
+                                MODES[(self.editor_tab as usize + step) % MODES.len()].0,
+                            );
+                        }
+                        _ => return true,
+                    }
                     return false;
                 }
             }
@@ -59,6 +86,9 @@ impl PoetApp {
 
     pub(super) fn switch_tab(&mut self, tab: EditorTab) {
         if self.editor_tab != tab {
+            if tab == EditorTab::Cover {
+                self.load_sibling_cover();
+            }
             self.editor_tab = tab;
             self.folded_pins = FoldedPins::default();
             self.stress_selected = None;
@@ -427,7 +457,7 @@ impl PoetApp {
         if width(&labels) > budget - 48.0 {
             labels = measure(16.0 * (budget - 48.0) / width(&labels));
         }
-        let gap = ((budget - width(&labels)) / 3.0).clamp(12.0, 40.0);
+        let gap = ((budget - width(&labels)) / MODES.len() as f32).clamp(12.0, 40.0);
         let mut labels = labels.into_iter();
         let tabs = ctx.with_accessibility_parent(group, || {
             MODES.map(|(tab, title)| {
@@ -520,16 +550,23 @@ impl PoetApp {
             }
         }
         match self.editor_tab {
-            EditorTab::Format => {
-                if ui
-                    .button(FORMAT_LABEL)
-                    .on_hover_text(
-                        "Превратить заголовки в теги, например ## Припев → [Припев].\n\
-                         Вынести название песни и убрать разметку Markdown.",
-                    )
-                    .clicked()
-                {
+            EditorTab::Format | EditorTab::Cover => {
+                let cover = self.editor_tab == EditorTab::Cover;
+                let detail = if cover {
+                    "Перенести структуру оригинала в ваш текст."
+                } else {
+                    "Вынести название песни и убрать разметку Markdown."
+                };
+                let hint = format!(
+                    "Найти припевы и разметить куплеты даже без пустых строк.\n\
+                     В припеве могут отличаться пара слов или целая строка.\n{detail}"
+                );
+                if ui.button(FORMAT_LABEL).on_hover_text(hint).clicked() {
                     self.format_document();
+                }
+                if cover {
+                    let (left, right) = self.cover_texts();
+                    cover::summary(ui, left, right, compact);
                 }
             }
             EditorTab::Stress => {

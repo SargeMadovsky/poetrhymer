@@ -7,10 +7,26 @@ use std::{
 /// Panel visibility is independent of the poem and of its undo history.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PanelPreferences {
-    pub outline_hidden: [bool; 3],
-    pub rhymes_open: [bool; 3],
+    #[serde(deserialize_with = "tab_flags")]
+    pub outline_hidden: [bool; 4],
+    #[serde(deserialize_with = "tab_flags")]
+    pub rhymes_open: [bool; 4],
     pub pin_outline: bool,
     pub pin_rhymes: bool,
+    /// Original inset and both dividers, in ten-thousandths of the editor width.
+    #[serde(default)]
+    pub cover_columns: Option<[u16; 3]>,
+    #[serde(default)]
+    pub cover_first: bool,
+}
+
+// Older sessions have three tabs.
+fn tab_flags<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[bool; 4], D::Error> {
+    let mut result = [false; 4];
+    for (slot, flag) in result.iter_mut().zip(Vec::<bool>::deserialize(d)?) {
+        *slot = flag;
+    }
+    Ok(result)
 }
 
 pub const DEFAULT_VERSE_FONT: &str = "Georgia";
@@ -145,7 +161,27 @@ impl FontPreferences {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+pub struct Draft {
+    pub id: String,
+    pub snapshot: crate::history::Snapshot,
+    pub path: Option<PathBuf>,
+    pub original: String,
+    #[serde(default)]
+    pub right_chosen: bool,
+    pub mode: usize,
+    pub dirty: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Session {
+    #[serde(default)]
+    pub active_document: Option<String>,
+    #[serde(default)]
+    pub other_tabs: Vec<Draft>,
+    #[serde(default)]
+    pub active_tab: usize,
+    #[serde(default)]
+    pub dirty: bool,
     pub text: String,
     #[serde(default)]
     pub document_title: Option<String>,
@@ -174,6 +210,12 @@ pub struct Session {
     pub stress_mode: bool,
     #[serde(default)]
     pub meter_mode: bool,
+    #[serde(default)]
+    pub cover_mode: bool,
+    #[serde(default)]
+    pub original: String,
+    #[serde(default)]
+    pub right_chosen: bool,
 }
 
 /// A recovered draft is already safe in local recovery. For a named file,
@@ -407,6 +449,115 @@ pub fn save_recovery(session: &Session) -> Result<(), String> {
     write_text(&recovery_path(), &content)
 }
 
+// Migrate sessions that used to make an empty, auto-tagged template
+// the main document. Session "original" stores the non-primary column.
+pub fn restore_cover_side(
+    state: &mut crate::history::Snapshot,
+    secondary: &mut String,
+    right_chosen: &mut bool,
+) {
+    if *right_chosen && !secondary.is_empty() && !crate::formatter::has_lyrics(&state.text) {
+        std::mem::swap(&mut state.text, secondary);
+        *right_chosen = false;
+        state.rhyme_links.clear();
+        state.stress_marks.clear();
+        state.meter_overrides.clear();
+    }
+}
+
+pub fn is_cover(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cover"))
+}
+
+// In-memory comparison snapshot. Only the cover text belongs in .cover.
+// The original is a separate .txt even when the columns change places.
+pub struct CoverFile {
+    pub left: String,
+    pub right: String,
+    pub title: Option<String>,
+    pub primary_left: bool,
+}
+
+#[derive(Deserialize)]
+struct LegacyCover {
+    version: u32,
+    left: String,
+    right: String,
+    title: Option<String>,
+    primary_left: bool,
+}
+
+impl CoverFile {
+    pub fn load(path: &Path, raw: &str, opened_txt: Option<&str>) -> Result<Self, String> {
+        // Detect the previous JSON envelope, not arbitrary braces in lyrics.
+        let legacy = raw.trim_start().strip_prefix('{').is_some_and(|body| {
+            body.trim_start().starts_with("\"version\"")
+                || (body.contains("\"primary_left\"")
+                    && body.contains("\"left\"")
+                    && body.contains("\"right\""))
+        });
+        let (left, right, title) = if legacy {
+            let file: LegacyCover = serde_json::from_str(raw).map_err(|_| {
+                "Не удалось прочитать файл кавера. Проверьте содержимое файла.".to_owned()
+            })?;
+            if file.version != 1 {
+                return Err("Эта версия формата кавера не поддерживается.".into());
+            }
+            if file.primary_left && crate::formatter::has_lyrics(&file.right) {
+                return Err("В файле кавера неверно указана основная колонка.".into());
+            }
+            (
+                opened_txt.map(str::to_owned).unwrap_or(file.left),
+                file.right,
+                file.title,
+            )
+        } else {
+            let txt = path.with_extension("txt");
+            let left = match opened_txt {
+                Some(text) => text.to_owned(),
+                None if txt
+                    .try_exists()
+                    .map_err(|e| format!("Не удалось проверить оригинал TXT: {e}"))? =>
+                {
+                    read_text(&txt)?
+                }
+                None => String::new(),
+            };
+            (left, raw.to_owned(), None)
+        };
+        let primary_left = !crate::formatter::has_lyrics(&right);
+        Ok(Self {
+            left,
+            right,
+            title,
+            primary_left,
+        })
+    }
+
+    pub fn baseline(
+        path: Option<&Path>,
+        raw: Option<&str>,
+        saved_original: Option<&str>,
+    ) -> Option<Self> {
+        let path = path.filter(|p| is_cover(p))?;
+        Self::load(path, raw?, saved_original).ok()
+    }
+
+    pub fn matches(&self, text: &str, original: &str, right_chosen: bool) -> bool {
+        let (left, right) = if right_chosen {
+            (original, text)
+        } else {
+            (text, original)
+        };
+        self.left == left && self.right == right
+    }
+
+    pub fn comparison(&self) -> String {
+        format!("Оригинал\n{}\n\nВаш кавер\n{}", self.left, self.right)
+    }
+}
+
 pub fn read_text(path: &Path) -> Result<String, String> {
     let bytes = fs::read(path).map_err(|e| format!("Не удалось открыть файл: {e}"))?;
     String::from_utf8(bytes)
@@ -437,20 +588,68 @@ fn save_checked(
     text: &str,
     expected: Option<&str>,
 ) -> Result<(), SaveError> {
+    let _lock = save_lock(root)?;
+    let disk = disk_text(path)?;
+    if disk.as_deref() != expected {
+        return Err(SaveError::Changed(disk));
+    }
+    write_document(path, text, expected)
+}
+
+fn save_lock(root: &Path) -> Result<fs::File, SaveError> {
     let io = |e: std::io::Error| SaveError::Io(e.to_string());
     fs::create_dir_all(root).map_err(io)?;
     let lock = lock_file(&root.join("save.lock")).map_err(io)?;
     lock.try_lock()
         .map_err(|_| SaveError::Io("Идёт другое сохранение. Повторите попытку.".into()))?;
-    let disk = if path.try_exists().map_err(io)? {
-        Some(read_text(path).map_err(SaveError::Io)?)
+    Ok(lock)
+}
+
+fn disk_text(path: &Path) -> Result<Option<String>, SaveError> {
+    if path
+        .try_exists()
+        .map_err(|e| SaveError::Io(e.to_string()))?
+    {
+        read_text(path).map(Some).map_err(SaveError::Io)
     } else {
-        None
-    };
+        Ok(None)
+    }
+}
+
+// Compare both files before touching either. Confirming a change to
+// the cover never authorizes overwriting a different sibling TXT.
+pub fn save_cover_pair(
+    path: &Path,
+    pair: &CoverFile,
+    expected: Option<&str>,
+    previous: Option<&str>,
+    original_open: bool,
+) -> Result<(), SaveError> {
+    let _lock = save_lock(&data_root())?;
+    let disk = disk_text(path)?;
     if disk.as_deref() != expected {
         return Err(SaveError::Changed(disk));
     }
-    if disk.is_none() {
+    let original = pair.left.as_str();
+    if !original.trim().is_empty() {
+        let txt = path.with_extension("txt");
+        let old = disk_text(&txt)?;
+        if old.as_deref() != Some(original) {
+            if original_open || (old.is_some() && old.as_deref() != previous) {
+                return Err(SaveError::Io(format!(
+                    "Файл «{}» изменён или открыт в другой вкладке. Выберите другое имя через Ctrl+Shift+S.",
+                    txt.display()
+                )));
+            }
+            write_document(&txt, original, old.as_deref())?;
+        }
+    }
+    write_document(path, &pair.right, expected)
+}
+
+fn write_document(path: &Path, text: &str, expected: Option<&str>) -> Result<(), SaveError> {
+    let io = |e: std::io::Error| SaveError::Io(e.to_string());
+    if expected.is_none() {
         use std::io::Write;
         let parent = path
             .parent()
@@ -565,6 +764,10 @@ mod tests {
         let path = dir.path().join("Песня.txt");
         write_text(&path, "\u{feff}Первая строка\r\nЁж").unwrap();
         let session = Session {
+            active_document: None,
+            other_tabs: Vec::new(),
+            active_tab: 0,
+            dirty: false,
             text: "Первая строка\r\nЁж".into(),
             document_title: Some("Песня".into()),
             dictionary_folder: String::new(),
@@ -576,9 +779,11 @@ mod tests {
             light_theme: true,
             fonts: FontPreferences::default(),
             panels: PanelPreferences {
-                outline_hidden: [false, false, true],
-                rhymes_open: [true, false, false],
+                outline_hidden: [false, false, true, false],
+                rhymes_open: [true, false, false, false],
                 pin_rhymes: true,
+                cover_columns: Some([500, 3500, 6000]),
+                cover_first: true,
                 ..Default::default()
             },
             stress_marks: vec![crate::stress::Mark {
@@ -588,6 +793,9 @@ mod tests {
             }],
             stress_mode: true,
             meter_mode: true,
+            cover_mode: false,
+            original: "Идёт дождь".into(),
+            right_chosen: true,
             meter_overrides: vec![crate::meter::Override {
                 scope: crate::meter::Scope::Line,
                 start: 0,
@@ -604,6 +812,8 @@ mod tests {
         assert_eq!(restored.panels, session.panels);
         assert!(restored.stress_mode);
         assert!(restored.meter_mode);
+        assert_eq!(restored.original, "Идёт дождь");
+        assert!(restored.right_chosen);
         assert_eq!(restored.meter_overrides, session.meter_overrides);
         assert_eq!(restored.stress_marks, session.stress_marks);
         let baseline = saved_text_after_recovery(&restored.text, restored.file_path.as_deref());

@@ -117,6 +117,9 @@ impl PoetApp {
             .show(ctx, |ui| {
                 let mut column = self.side_column(ui, chrome::Side::Right, 16.0);
                 let ui = &mut column;
+                if ui.available_height() < 610. {
+                    ui.spacing_mut().item_spacing.y = 3.;
+                }
                 if self.focus_mode.active {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Рифмы").font(fonts::heading(22.0)));
@@ -144,7 +147,7 @@ impl PoetApp {
                     .max_height((ui.available_height() - reserve).max(120.0))
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.spacing_mut().item_spacing.y = ui.spacing().item_spacing.y.min(4.0);
                         self.rhyme_settings(ui);
                     });
                 ui.separator();
@@ -722,6 +725,8 @@ impl PoetApp {
                         ui.horizontal_wrapped(&mut render);
                     });
                 } else {
+                    ui.spacing_mut().item_spacing.y = ui.spacing().item_spacing.y.min(3.);
+                    ui.spacing_mut().button_padding.y = ui.spacing().button_padding.y.min(5.);
                     render(ui);
                 }
             });

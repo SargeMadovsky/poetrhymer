@@ -25,8 +25,8 @@ fn is_word_char(c: char) -> bool {
 
 fn heading_title(line: &str) -> Option<String> {
     let line = line.trim();
-    let title = if let Some(title) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        (!title.contains(['[', ']'])).then_some(title)?
+    let title = if let Some(title) = crate::formatter::bracketed(line) {
+        title
     } else if let Some(title) = crate::formatter::bold_heading(line) {
         title
     } else {
