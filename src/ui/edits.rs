@@ -15,73 +15,90 @@ impl PoetApp {
             self.text = text;
             return;
         }
-        // Lyrics stay in order, including identical copies of the chorus.
-        // Only transfer exact lines with the same number of occurrences.
-        let mut occurrences = std::collections::HashMap::<_, (Vec<_>, Vec<_>)>::new();
-        for line in self.parsed.iter() {
-            occurrences
-                .entry(&self.text[line.span.clone()])
-                .or_default()
-                .0
-                .push(line.index);
-        }
-        let lines = core::parse_lines(&text);
-        for line in &lines {
-            if let Some((_, indices)) = occurrences.get_mut(&text[line.span.clone()]) {
-                indices.push(line.index);
-            }
-        }
-        let mut mapped = vec![None; self.parsed.len()];
-        for (old, new) in occurrences.into_values() {
-            if old.len() == new.len() {
-                for (before, after) in old.into_iter().zip(new) {
-                    mapped[before] = Some(after);
-                }
-            }
-        }
-        let offset = |start| {
-            let old = self
-                .parsed
-                .partition_point(|line| line.span.start <= start)
-                .checked_sub(1)?;
-            Some(lines[mapped[old]?].span.start + (start - self.parsed[old].span.start))
-        };
-        self.stress_marks.retain_mut(|mark| {
-            let Some(start) = offset(mark.start) else {
-                return false;
-            };
-            mark.start = start;
-            true
-        });
-        self.meter_overrides.retain_mut(|item| {
-            if item.guard.is_none() {
-                if let Some(first) = lines.first().filter(|line| line.section.is_some()) {
-                    item.guard = Some(text[first.span.clone()].to_owned());
-                }
-                return true;
-            }
-            let Some(start) = offset(item.start) else {
-                return false;
-            };
-            item.start = start;
-            true
-        });
-        self.rhyme_links.retain_mut(|link| {
-            let Some(&Some(target)) = mapped.get(link.target) else {
-                return false;
-            };
-            link.target = target;
-            if let Some(old) = link.anchor {
-                let Some(&Some(anchor)) = mapped.get(old) else {
-                    return false;
-                };
-                link.anchor = Some(anchor);
-            }
-            true
-        });
+        remap_tags(
+            &self.text,
+            &self.parsed,
+            &text,
+            &mut self.stress_marks,
+            &mut self.meter_overrides,
+            &mut self.rhyme_links,
+        );
         self.stress_text = text.clone();
         self.text = text;
     }
+}
+
+pub(super) fn remap_tags(
+    before: &str,
+    parsed: &[core::LineInfo],
+    text: &str,
+    marks: &mut Vec<stress::Mark>,
+    overrides: &mut Vec<meter::Override>,
+    links: &mut Vec<core::RhymeLink>,
+) {
+    // Lyrics stay in order, including identical copies of the chorus.
+    // Only transfer exact lines with the same number of occurrences.
+    let mut occurrences = std::collections::HashMap::<_, (Vec<_>, Vec<_>)>::new();
+    for line in parsed.iter() {
+        occurrences
+            .entry(&before[line.span.clone()])
+            .or_default()
+            .0
+            .push(line.index);
+    }
+    let lines = core::parse_lines(text);
+    for line in &lines {
+        if let Some((_, indices)) = occurrences.get_mut(&text[line.span.clone()]) {
+            indices.push(line.index);
+        }
+    }
+    let mut mapped = vec![None; parsed.len()];
+    for (old, new) in occurrences.into_values() {
+        if old.len() == new.len() {
+            for (before, after) in old.into_iter().zip(new) {
+                mapped[before] = Some(after);
+            }
+        }
+    }
+    let offset = |start| {
+        let old = parsed
+            .partition_point(|line| line.span.start <= start)
+            .checked_sub(1)?;
+        Some(lines[mapped[old]?].span.start + (start - parsed[old].span.start))
+    };
+    marks.retain_mut(|mark| {
+        let Some(start) = offset(mark.start) else {
+            return false;
+        };
+        mark.start = start;
+        true
+    });
+    overrides.retain_mut(|item| {
+        if item.guard.is_none() {
+            if let Some(first) = lines.first().filter(|line| line.section.is_some()) {
+                item.guard = Some(text[first.span.clone()].to_owned());
+            }
+            return true;
+        }
+        let Some(start) = offset(item.start) else {
+            return false;
+        };
+        item.start = start;
+        true
+    });
+    links.retain_mut(|link| {
+        let Some(&Some(target)) = mapped.get(link.target) else {
+            return false;
+        };
+        link.target = target;
+        if let Some(old) = link.anchor {
+            let Some(&Some(anchor)) = mapped.get(old) else {
+                return false;
+            };
+            link.anchor = Some(anchor);
+        }
+        true
+    });
 }
 
 #[derive(Clone, Debug, PartialEq)]

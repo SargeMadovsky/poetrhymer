@@ -9,10 +9,7 @@ impl PoetApp {
     // Handle Ctrl+Enter before either TextEdit or a focused grid button can consume Enter.
     pub(super) fn stress_shortcuts(&mut self, ctx: &egui::Context) {
         use egui::{Key, Modifiers};
-        if matches!(self.editor_tab, EditorTab::Format | EditorTab::Cover)
-            || self.blocked()
-            || ctx.memory(|m| m.any_popup_open())
-        {
+        if self.blocked() || ctx.memory(|m| m.any_popup_open()) {
             return;
         }
         if self.stress_selected.is_some() {
@@ -38,22 +35,24 @@ impl PoetApp {
             return;
         }
         let focused = ctx.memory(|m| m.focused());
-        let grid = if self.editor_tab == EditorTab::Meter && self.meter_analysis.is_some() {
+        let grid = if self.tools.meter && self.meter_analysis.is_some() {
             meter_grid::focused_cell(ctx)
         } else {
             None
         };
-        let in_editor = focused.is_some() && focused == self.poem_editor_id;
-        if !in_editor
-            && grid.is_none()
-            && !(self.editor_tab == EditorTab::Stress && focused.is_none())
-        {
+        if self.editor_tab == EditorTab::Cover && focused == Some(self.secondary_editor_id()) {
+            self.secondary_active = true;
+        } else if focused.is_some() && focused == self.poem_editor_id {
+            self.secondary_active = false;
+        }
+        if focused.is_some() && focused != self.active_editor_id() && grid.is_none() {
             return;
         }
         if !ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter)) {
             return;
         }
         if let Some(hit) = grid {
+            self.secondary_active = hit.secondary;
             self.meter_line = Some(hit.line);
             self.open_stress_at_byte(ctx, hit.byte, focused);
         } else {
@@ -67,18 +66,26 @@ impl PoetApp {
         byte: usize,
         cell: Option<egui::Id>,
     ) {
-        let Some(span) = stress::word_at(&self.text, byte) else {
+        let Some(span) = stress::word_at(self.active_text(), byte) else {
             return;
         };
-        if !self.text.is_char_boundary(byte) || !stress::needs_mark(&self.text[span.clone()]) {
+        if !self.active_text().is_char_boundary(byte)
+            || !stress::needs_mark(&self.active_text()[span.clone()])
+        {
             return;
         }
         self.stress_origin = cell.map(|cell| GridOrigin {
             cell,
-            vowel: core::syllables(&self.text[span.start..byte]),
+            vowel: core::syllables(&self.active_text()[span.start..byte]),
         });
         self.stress_selected = Some(span.start);
-        self.stress_popup_pos = ctx.screen_rect().center() - egui::vec2(150.0, 80.0);
+        self.stress_popup_pos = cell
+            .and_then(|id| ctx.read_response(id).map(|r| r.rect.center_top()))
+            .or_else(|| {
+                self.active_editor_id()
+                    .and_then(|id| ctx.data(|d| d.get_temp::<egui::Pos2>(id.with("stress_anchor"))))
+            })
+            .unwrap_or_else(|| ctx.screen_rect().center());
         self.stress_focus = true;
     }
 
@@ -91,12 +98,11 @@ impl PoetApp {
         let Some(origin) = &self.stress_origin else {
             return;
         };
-        if self.editor_tab != EditorTab::Meter || ctx.memory(|m| m.focused()) != self.poem_editor_id
-        {
+        if !self.tools.meter || ctx.memory(|m| m.focused()) != self.active_editor_id() {
             self.stress_origin = None;
             return;
         }
-        if self.meter_analysis.is_none() {
+        if self.active_meter().is_none() {
             return;
         }
         if ctx.read_response(origin.cell).is_some() {
@@ -179,7 +185,7 @@ pub(super) fn vowel_focus(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{EditorTab, PoetApp};
+    use super::super::PoetApp;
     use super::*;
     use egui::Key;
 
@@ -223,7 +229,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = PoetApp::new(&ctx, None);
         app.replace_document("Луна́ луна́ луна́ луна́ луна́ луна́".into(), None);
-        app.switch_tab(EditorTab::Meter);
+        app.tools.meter = true;
         app.panels.pin_outline = true;
         app.panels.pin_rhymes = true;
         app.meter_line = Some(0);
@@ -262,15 +268,16 @@ mod tests {
 
     #[test]
     fn meter_cell_shortcut_previews_its_vowel_and_restores_grid_focus() {
+        use crate::storage::MeterView;
         use egui::Modifiers;
-        for symbols in [false, true] {
+        for view in [MeterView::Scheme, MeterView::Syllables, MeterView::Columns] {
             let ctx = egui::Context::default();
             let mut app = PoetApp::new(&ctx, None);
             ctx.enable_accesskit();
             let poem = "[Куплет]\nШумозвон тихонько дышит.";
             app.replace_document(poem.into(), None);
-            app.switch_tab(EditorTab::Meter);
-            app.meter_symbols = symbols;
+            app.tools.meter = true;
+            app.tools.view = view;
             analyze_meter(&mut app);
             meter_frame(&mut app, &ctx, None);
             let cell = meter_grid::cell_id(&ctx, 1, 1);
@@ -301,7 +308,7 @@ mod tests {
                 assert_eq!(
                     ctx.memory(|m| m.focused()),
                     Some(cell),
-                    "symbols {symbols}, confirm {confirm}"
+                    "view {view:?}, confirm {confirm}"
                 );
             }
             app.undo();
@@ -316,7 +323,7 @@ mod tests {
         let mut app = PoetApp::new(&ctx, None);
         let poem = "Здесь шумозвон.";
         app.replace_document(poem.into(), None);
-        app.switch_tab(EditorTab::Meter);
+        app.tools.meter = true;
         analyze_meter(&mut app);
         app.requested_cursor = Some(8);
         meter_frame(&mut app, &ctx, None);
@@ -365,7 +372,7 @@ mod tests {
             ..Default::default()
         };
         ctx.run(input, |ctx| {
-            app.editor(ctx);
+            app.editor(ctx, false);
             if open && app.stress_selected.is_none() {
                 app.open_stress_at_cursor(ctx);
             }
@@ -380,7 +387,7 @@ mod tests {
         ctx.enable_accesskit();
         let word = "шумозвон";
         app.replace_document(word.to_owned(), None);
-        app.editor_tab = EditorTab::Stress;
+        app.tools.stress = true;
         app.requested_cursor = Some(2);
         let analysis = stress::analyze(word, &[], None);
         assert_eq!(analysis.tokens[0].source, stress::Source::Unknown);
@@ -415,7 +422,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = PoetApp::new(&ctx, None);
         app.replace_document("замок".to_owned(), None);
-        app.editor_tab = EditorTab::Stress;
+        app.tools.stress = true;
         let mut analysis = stress::analyze(&app.text, &[], None);
         analysis.tokens[0].source = stress::Source::Ambiguous;
         analysis.tokens[0].choices = vec![0, 1];

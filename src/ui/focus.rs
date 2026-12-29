@@ -26,7 +26,7 @@ impl PoetApp {
     }
 
     fn focus_poem(&self, ctx: &egui::Context) {
-        if let Some(id) = self.poem_editor_id {
+        if let Some(id) = self.active_editor_id() {
             // Leave both ends of the TextEdit selection and the caret affinity intact.
             ctx.memory_mut(|m| m.request_focus(id));
         }
@@ -128,10 +128,10 @@ impl PoetApp {
                 root.ctx().request_discard("Restore editor controls");
             }
             // The grid needs room for syllable columns and the meter of each line.
-            let width = if self.editor_tab == EditorTab::Meter {
+            let width = if self.tools.meter || self.editor_tab == EditorTab::Cover {
                 840.0
             } else {
-                660.0
+                660.0 + 2. * meter_grid::focus_inset(self.tools)
             };
             rect = rect.shrink2(egui::vec2(((rect.width() - width) * 0.5).max(0.0), 0.0));
             rect.min.y += (rect.height() * 0.055).clamp(32.0, 64.0);

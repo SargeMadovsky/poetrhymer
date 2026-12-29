@@ -291,6 +291,13 @@ pub struct Line {
 }
 
 impl Line {
+    pub(crate) fn flexible(&self, column: usize) -> bool {
+        let index = self.words.partition_point(|w| w.range.end <= column);
+        self.words
+            .get(index)
+            .is_some_and(|w| w.range.contains(&column) && matches!(w.kind, WordKind::Flexible))
+    }
+
     /// Whole words intersecting the visible syllable columns, including clipped ends.
     pub(crate) fn word_columns(
         &self,
@@ -450,7 +457,11 @@ fn fit_feet(line: &Line, meter: Meter, feet: usize) -> Fit {
 
 // Display slices, one per vowel. Keep punctuation and vowelless words in the
 // line, and keep combining accents attached to the preceding vowel.
-fn syllable_spans(text: &str, span: Range<usize>, vowels: &[usize]) -> Vec<Range<usize>> {
+pub(crate) fn syllable_spans(
+    text: &str,
+    span: Range<usize>,
+    vowels: &[usize],
+) -> Vec<Range<usize>> {
     let breaks = word_breaks(&text[span.clone()], span.start);
     let mut start = span.start;
     let mut spans = Vec::with_capacity(vowels.len());

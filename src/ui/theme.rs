@@ -18,8 +18,6 @@ pub(crate) struct Palette {
     pub section: Color32,
     pub manual: Color32,
     pub unresolved: Color32,
-    pub unresolved_fill: Color32,
-    pub unresolved_line: Color32,
     pub rhyme_fill: Color32,
     pub rhyme_line: Color32,
     pub rhyme_medium: Color32,
@@ -29,11 +27,11 @@ pub(crate) struct Palette {
     pub outline_selected: Color32,
     pub beat: Color32,
     pub extra: Color32,
-    pub meter_gap: Color32,
     pub meter_extra: Color32,
     pub meter_missed: Color32,
     pub meter_strong: Color32,
     pub meter_weak: Color32,
+    pub meter_gap: Color32,
     pub meter_hover: Color32,
     pub grid_match: Color32,
     pub grid_match_edge: Color32,
@@ -59,8 +57,6 @@ pub(super) const DARK: Palette = Palette {
     section: Color32::from_rgb(131, 185, 185),
     manual: Color32::from_rgb(113, 216, 199),
     unresolved: Color32::from_rgb(250, 166, 151),
-    unresolved_fill: Color32::from_rgb(61, 38, 43),
-    unresolved_line: Color32::from_rgb(196, 111, 103),
     rhyme_fill: Color32::from_rgb(69, 57, 42),
     rhyme_line: Color32::from_rgb(88, 101, 102),
     rhyme_medium: Color32::from_rgb(191, 193, 204),
@@ -70,11 +66,11 @@ pub(super) const DARK: Palette = Palette {
     outline_selected: Color32::from_rgb(64, 53, 40),
     beat: Color32::from_rgb(131, 210, 199),
     extra: Color32::from_rgb(255, 157, 147),
-    meter_gap: Color32::from_rgb(28, 35, 40),
     meter_extra: Color32::from_rgb(68, 45, 50),
     meter_missed: Color32::from_rgb(65, 54, 40),
     meter_strong: Color32::from_rgb(35, 61, 66),
     meter_weak: Color32::from_rgb(34, 45, 60),
+    meter_gap: Color32::from_rgb(28, 35, 40),
     meter_hover: Color32::from_rgb(54, 68, 80),
     grid_match: Color32::from_rgb(86, 38, 140),
     grid_match_edge: Color32::from_rgb(202, 167, 242),
@@ -100,8 +96,6 @@ pub(super) const LIGHT: Palette = Palette {
     section: Color32::from_rgb(39, 102, 105),
     manual: Color32::from_rgb(7, 96, 91),
     unresolved: Color32::from_rgb(152, 46, 37),
-    unresolved_fill: Color32::from_rgb(252, 228, 221),
-    unresolved_line: Color32::from_rgb(186, 74, 63),
     rhyme_fill: Color32::from_rgb(250, 230, 199),
     rhyme_line: Color32::from_rgb(164, 179, 172),
     rhyme_medium: Color32::from_rgb(68, 84, 110),
@@ -111,11 +105,11 @@ pub(super) const LIGHT: Palette = Palette {
     outline_selected: Color32::from_rgb(248, 228, 197),
     beat: Color32::from_rgb(0, 89, 83),
     extra: Color32::from_rgb(146, 44, 36),
-    meter_gap: Color32::from_rgb(244, 244, 239),
     meter_extra: Color32::from_rgb(251, 228, 224),
     meter_missed: Color32::from_rgb(249, 234, 212),
     meter_strong: Color32::from_rgb(220, 239, 235),
     meter_weak: Color32::from_rgb(232, 238, 245),
+    meter_gap: Color32::from_rgb(244, 244, 239),
     meter_hover: Color32::from_rgb(211, 224, 231),
     grid_match: Color32::from_rgb(227, 213, 255),
     grid_match_edge: Color32::from_rgb(105, 65, 152),
@@ -123,6 +117,18 @@ pub(super) const LIGHT: Palette = Palette {
     other_match: Color32::from_rgb(241, 234, 254),
     match_text: Color32::from_rgb(57, 33, 87),
 };
+
+impl Palette {
+    pub(super) fn meter_band(&self, mut base: Color32, active: bool, hovered: bool) -> Color32 {
+        if active {
+            base = base.lerp_to_gamma(self.selection, 0.24);
+        }
+        if hovered {
+            base = base.lerp_to_gamma(self.beat, 0.13);
+        }
+        base
+    }
+}
 
 pub(super) fn palette(ui: &egui::Ui) -> &'static Palette {
     if ui.visuals().dark_mode {
@@ -227,7 +233,7 @@ mod tests {
             }
             check(p.success, p.panel, 4.5);
             check(p.error, p.panel, 4.5);
-            check(p.unresolved, p.unresolved_fill, 4.5);
+            check(p.unresolved, p.canvas, 4.5);
             check(p.grid_match_edge, p.grid_match, 3.);
             for bg in [p.active_match, p.other_match] {
                 check(p.match_text, bg, 4.5);
@@ -239,11 +245,26 @@ mod tests {
                 p.meter_hover,
                 p.meter_strong,
                 p.meter_weak,
+                p.meter_gap,
                 p.meter_extra,
                 p.meter_missed,
             ] {
                 for fg in [p.ink, p.beat, p.accent, p.extra, p.muted] {
                     check(fg, bg, 4.5);
+                }
+            }
+            for (base, fg) in [
+                (p.meter_weak, p.ink),
+                (p.meter_strong, p.beat),
+                (p.meter_extra, p.extra),
+                (p.meter_missed, p.accent),
+                (p.meter_weak, p.unresolved),
+                (p.meter_strong, p.unresolved),
+            ] {
+                for active in [false, true] {
+                    for hover in [false, true] {
+                        check(fg, p.meter_band(base, active, hover), 4.5);
+                    }
                 }
             }
         }

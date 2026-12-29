@@ -20,10 +20,6 @@ mod installed {
 const OPEN_DATA: &[u8] = include_bytes!("../../assets/fonts/OpenDyslexic-Regular.otf");
 const SEARCH: &str = "font_search";
 
-pub(super) fn verse_detail(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("verse_detail".into()))
-}
-
 pub(super) fn heading(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("heading".into()))
 }
@@ -144,13 +140,7 @@ fn apply(ctx: &egui::Context, selection: &FontPreferences) -> [Option<&'static s
         warning(&defs, interface.as_deref()),
     ];
     let heading = with_fallback(serif, &fallback);
-    let poem = with_fallback(verse.clone(), &heading);
-    // Keep the original sans-serif section labels, previews and grid by default.
-    let grid = if selection.verse_face() == storage::DEFAULT_VERSE_FONT {
-        fallback.clone()
-    } else {
-        with_fallback(verse, &fallback)
-    };
+    let poem = with_fallback(verse, &heading);
     // Tall faces such as OpenDyslexic need less vertical padding in 34 pt controls.
     let height = interface
         .as_ref()
@@ -169,11 +159,7 @@ fn apply(ctx: &egui::Context, selection: &FontPreferences) -> [Option<&'static s
         FontFamily::Proportional,
         with_fallback(interface, &fallback),
     );
-    for (name, faces) in [
-        ("verse", poem),
-        ("heading", heading),
-        ("verse_detail", grid),
-    ] {
+    for (name, faces) in [("verse", poem), ("heading", heading)] {
         defs.families.insert(FontFamily::Name(name.into()), faces);
     }
     ctx.set_fonts(defs);
@@ -761,7 +747,7 @@ impl PoetApp {
                 }
                 ui.separator();
                 for (i, (role, sample, font)) in [
-                    ("Для стихов", "Тихо светится окно.", verse_font(21.0)),
+                    ("Для стихов", "Тихо светится окно.", verse_font()),
                     (
                         "Для интерфейса",
                         "Структура   ·   Ударения   ·   Рифмы",
@@ -917,12 +903,13 @@ mod tests {
         for ppp in [1., 1.25, 1.5] {
             ctx.set_pixels_per_point(ppp);
             let _ = ctx.run(Default::default(), |ctx| {
-                let scale =
-                    (ppp * 21. * face.height_unscaled() / face.units_per_em().unwrap()).round();
+                let scale = (ppp * verse_font().size * face.height_unscaled()
+                    / face.units_per_em().unwrap())
+                .round();
                 let font = face.as_scaled(scale);
                 let text = "Жж Чч Лл Поле было. Заготовил фуража";
                 let galley =
-                    ctx.fonts(|f| f.layout_no_wrap(text.into(), verse_font(21.), Color32::WHITE));
+                    ctx.fonts(|f| f.layout_no_wrap(text.into(), verse_font(), Color32::WHITE));
                 let mut x: f32 = 0.;
                 let mut previous = None;
                 for glyph in &galley.rows[0].glyphs {
@@ -991,9 +978,13 @@ mod tests {
                         .size()
                         .x
                 };
-                assert_eq!(width(verse_font(21.0)), width(heading(21.0)));
-                assert_ne!(width(verse_font(21.0)), width(FontId::proportional(21.0)));
-                assert!(fonts.has_glyph(&verse_font(21.0), 'ё'));
+                let verse = verse_font();
+                assert_eq!(width(verse.clone()), width(heading(verse.size)));
+                assert_ne!(
+                    width(verse.clone()),
+                    width(FontId::proportional(verse.size))
+                );
+                assert!(fonts.has_glyph(&verse, 'ё'));
             });
         });
     }
@@ -1135,12 +1126,14 @@ mod tests {
             assert_eq!(apply(&ctx, &prefs), [None, None]);
             let mut widths = [0.0; 3];
             let _ = ctx.run(Default::default(), |ctx| {
-                widths = [
-                    verse_font(21.),
-                    FontId::proportional(14.),
-                    verse_detail(16.),
-                ]
-                .map(|id| {
+                let section = layout_poem("[Куплет 1]", None, false);
+                let tag = &section
+                    .sections
+                    .iter()
+                    .find(|s| !s.byte_range.is_empty())
+                    .unwrap()
+                    .format;
+                widths = [verse_font(), FontId::proportional(14.), tag.font_id.clone()].map(|id| {
                     ctx.fonts(|f| {
                         f.layout_no_wrap("Ещё одна строка".into(), id, Color32::WHITE)
                             .size()
@@ -1153,6 +1146,9 @@ mod tests {
         let original = widths("Georgia", "Segoe UI");
         let custom = widths(OPEN, "Segoe UI");
         let both = widths(OPEN, regular);
+        for [body, _, tag] in [original, custom, both] {
+            assert_eq!(body, tag);
+        }
         assert_ne!(original[0], custom[0]);
         assert_ne!(original[2], custom[2]);
         assert_eq!(original[1], custom[1]);

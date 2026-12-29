@@ -131,6 +131,7 @@ impl PoetApp {
         self.editor_scroll = 0.;
         self.stress_focus = false;
         self.stress_origin = None;
+        self.secondary_active = false;
         self.meter_line = None;
         self.folded_pins = Default::default();
         self.auto_rhymes = None;
@@ -155,10 +156,13 @@ impl PoetApp {
             path: self.file_path.take(),
             original: mem::take(&mut self.secondary_text),
             right_chosen: mem::take(&mut self.right_chosen),
+            tools: self.tools,
             mode: self.editor_tab as usize,
             snapshot: DocumentState {
                 text: mem::take(&mut self.text),
                 title: self.document_title.take(),
+                secondary_guard: None,
+                secondary: mem::take(&mut self.secondary),
                 stress_marks: mem::take(&mut self.stress_marks),
                 meter_overrides: mem::take(&mut self.meter_overrides),
                 rhyme_links: mem::take(&mut self.rhyme_links),
@@ -183,7 +187,8 @@ impl PoetApp {
             },
         );
         self.tabs.active = self.tabs.others.len();
-        self.editor_tab = EditorTab::Format;
+        self.editor_tab = EditorTab::Solo;
+        self.tools = storage::AnalysisOptions::new_document();
         self.reset_tab_view();
     }
 
@@ -201,11 +206,15 @@ impl PoetApp {
         self.file_path = p.draft.path;
         self.secondary_text = p.draft.original;
         self.right_chosen = p.draft.right_chosen;
-        self.editor_tab = match p.draft.mode {
-            1 => EditorTab::Stress,
-            2 => EditorTab::Meter,
-            3 => EditorTab::Cover,
-            _ => EditorTab::Format,
+        self.tools = p.draft.tools;
+        // Parked documents in old recovery files used indices 1 and 2
+        // for the dedicated stress and meter editors.
+        self.tools.stress |= p.draft.mode == 1;
+        self.tools.meter |= p.draft.mode == 2;
+        self.editor_tab = if p.draft.mode == 3 {
+            EditorTab::Cover
+        } else {
+            EditorTab::Solo
         };
         self.saved_text = p.saved_text;
         self.saved_cover = p.saved_cover;
@@ -224,7 +233,8 @@ impl PoetApp {
         self.reset_tab_view();
         if self.tabs.others.is_empty() {
             self.secondary_text.clear();
-            self.editor_tab = EditorTab::Format;
+            self.editor_tab = EditorTab::Solo;
+            self.tools = storage::AnalysisOptions::new_document();
             self.replace_document(String::new(), None);
         } else {
             self.resume_tab(self.tabs.active.min(self.tabs.others.len() - 1));

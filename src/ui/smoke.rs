@@ -22,13 +22,43 @@ fn find_window() -> Option<FindWindow> {
     })
 }
 
-fn quiet_fixture() -> Option<(EditorTab, &'static str, bool)> {
+#[derive(Clone, Copy, PartialEq)]
+enum Fixture {
+    Plain,
+    Stress,
+    Meter,
+}
+
+impl Fixture {
+    fn tools(self) -> storage::AnalysisOptions {
+        storage::AnalysisOptions {
+            stress: self == Self::Stress,
+            meter: self == Self::Meter,
+            view: if self == Self::Meter {
+                storage::MeterView::Syllables
+            } else {
+                storage::MeterView::Scheme
+            },
+            ..Default::default()
+        }
+    }
+}
+
+impl PoetApp {
+    fn fixture(&mut self, fixture: Fixture) {
+        self.switch_tab(EditorTab::Solo);
+        self.tools = fixture.tools();
+        self.schedule_stress();
+    }
+}
+
+fn quiet_fixture() -> Option<(Fixture, &'static str, bool)> {
     std::env::args().find_map(|arg| match arg.as_str() {
-        "--smoke-focus" => Some((EditorTab::Format, FOCUS_VERSE, true)),
-        "--smoke-focus-stress" => Some((EditorTab::Stress, STRESS_VERSE, true)),
-        "--smoke-focus-meter" => Some((EditorTab::Meter, METER_VERSE, true)),
+        "--smoke-focus" => Some((Fixture::Plain, FOCUS_VERSE, true)),
+        "--smoke-focus-stress" => Some((Fixture::Stress, STRESS_VERSE, true)),
+        "--smoke-focus-meter" => Some((Fixture::Meter, METER_VERSE, true)),
         "--smoke-stress-clean" | "--smoke-stress-help" => {
-            Some((EditorTab::Stress, STRESS_VERSE, false))
+            Some((Fixture::Stress, STRESS_VERSE, false))
         }
         _ => None,
     })
@@ -36,7 +66,7 @@ fn quiet_fixture() -> Option<(EditorTab, &'static str, bool)> {
 
 #[derive(Clone, Copy)]
 enum Columns {
-    Tab(EditorTab),
+    Tab(Fixture),
     Wide,
     PinnedMenu,
     NoExact,
@@ -44,18 +74,18 @@ enum Columns {
 }
 
 impl Columns {
-    fn tab(self) -> EditorTab {
+    fn tab(self) -> Fixture {
         match self {
             Self::Tab(tab) => tab,
-            _ => EditorTab::Format,
+            _ => Fixture::Plain,
         }
     }
 }
 
 fn columns_fixture() -> Option<Columns> {
     std::env::args().find_map(|arg| match arg.as_str() {
-        "--smoke-columns-stress" => Some(Columns::Tab(EditorTab::Stress)),
-        "--smoke-columns-meter" => Some(Columns::Tab(EditorTab::Meter)),
+        "--smoke-columns-stress" => Some(Columns::Tab(Fixture::Stress)),
+        "--smoke-columns-meter" => Some(Columns::Tab(Fixture::Meter)),
         "--smoke-columns-wide" => Some(Columns::Wide),
         "--smoke-menu-pinned" => Some(Columns::PinnedMenu),
         "--smoke-rhymes-no-exact" => Some(Columns::NoExact),
@@ -124,6 +154,79 @@ fn check_text_edges(ctx: &egui::Context) -> Result<(), String> {
         }
         Ok(())
     })
+}
+
+fn check_syllable_rows(ctx: &egui::Context, app: &PoetApp) -> Result<(), String> {
+    let cell = |id: egui::Id, line: usize, col: usize| {
+        ctx.read_response(id.with("inline_meter").with((line, col)))
+            .map(|r| r.rect)
+            .ok_or_else(|| {
+                let active = ctx.read_response(id.with("inline_meter").with((2usize, 4usize)));
+                format!(
+                    "missing syllable slot {line}/{col}, scroll {}, active {:?}",
+                    app.editor_scroll,
+                    active.map(|r| r.rect)
+                )
+            })
+    };
+    let id = app.poem_editor_id.ok_or("no editor for syllable grid")?;
+    let first = cell(id, 1, 0)?;
+    let next = cell(id, 2, 0)?;
+    if first.left() != next.left() || first.width() != next.width() || next.top() <= first.top() {
+        return Err(format!("misaligned syllables {first:?} / {next:?}"));
+    }
+    let painted = ctx.graphics(|layers| {
+        let Some(layer) = layers.get(egui::LayerId::background()) else { return false; };
+        layer.all_entries().any(|entry| matches!(&entry.shape,
+            egui::Shape::Vec(shapes) if shapes.iter().any(|s| matches!(s, egui::Shape::Rect(r) if r.rect == first && r.fill != egui::Color32::TRANSPARENT))
+        ))
+    });
+    if painted != app.tools.columns() {
+        return Err(format!(
+            "unexpected syllable background in {:?}",
+            app.tools.view
+        ));
+    }
+    // The seven-syllable opening line may wrap, but the next line must
+    // immediately follow its final syllable, with no extra plain text row.
+    let check_rows = |editor| -> Result<(), String> {
+        let last = cell(editor, 1, 6)?;
+        let second = cell(editor, 2, 0)?;
+        if (last.bottom() - second.top()).abs() > 0.5 {
+            return Err(format!(
+                "extra row between syllables {last:?} and {second:?}"
+            ));
+        }
+        Ok(())
+    };
+    check_rows(id)?;
+    if app.editor_tab == EditorTab::Cover {
+        let source = app.secondary_editor_id();
+        check_rows(source)?;
+        let wide = std::env::args()
+            .any(|arg| arg.starts_with("--smoke-rhythm-cover-") && arg.ends_with("-wide"));
+        if wide {
+            for editor in [id, source] {
+                let last = cell(editor, 5, 13)?;
+                let next = cell(editor, 6, 0)?;
+                if (last.bottom() - next.top()).abs() > 0.5 {
+                    return Err(format!("extra row after long line {last:?} / {next:?}"));
+                }
+            }
+        }
+        let last_line = if wide { 6 } else { 3 };
+        for line in 1..=last_line {
+            let a = cell(id, line, 0)?;
+            let b = cell(source, line, 0)?;
+            if (a.top() - b.top()).abs() > 0.5
+                || (a.width() - b.width()).abs() > 0.01
+                || a.intersects(b)
+            {
+                return Err(format!("unequal cover slots at line {line}: {a:?} / {b:?}"));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check_columns(ctx: &egui::Context, app: &PoetApp, case: Columns) -> Result<(), String> {
@@ -199,7 +302,24 @@ fn check_columns(ctx: &egui::Context, app: &PoetApp, case: Columns) -> Result<()
 }
 
 impl PoetApp {
-    pub(super) fn smoke_keyboard(&self, input: &mut egui::RawInput) {
+    pub(super) fn smoke_input(&self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        if self.tools.columns()
+            && std::env::args().any(|arg| arg == "--smoke-rhythm-cover-columns-hover")
+        {
+            // Drive egui's virtual pointer only. Leave the desktop mouse in place.
+            if self.smoke_stage == 2 && self.smoke_started.elapsed() > Duration::from_millis(260) {
+                if let Some(cell) = self.poem_editor_id.and_then(|id| {
+                    ctx.read_response(id.with("inline_meter").with((3usize, 2usize)))
+                }) {
+                    input
+                        .events
+                        .push(egui::Event::PointerMoved(cell.rect.center()));
+                }
+            } else {
+                input.events.push(egui::Event::PointerGone);
+            }
+            return;
+        }
         if columns_fixture().is_some() {
             input.events.push(egui::Event::PointerGone);
             return;
@@ -358,16 +478,6 @@ impl PoetApp {
         Ok(())
     }
 
-    fn wait_for_metadata(&mut self) -> Result<(), String> {
-        if let Some(pending) = self.opening.take() {
-            let snapshot = pending
-                .reply
-                .recv_timeout(Duration::from_secs(10))
-                .map_err(|e| e.to_string())??;
-            self.finish_open(pending.path, pending.text, snapshot);
-        }
-        Ok(())
-    }
     pub(super) fn smoke_restart(&mut self, ctx: &egui::Context) {
         if self.smoke_stage == 2 {
             return;
@@ -447,9 +557,9 @@ impl PoetApp {
                     choice: meter::Choice::Regular(meter::Meter::Iamb),
                     feet: Some(2),
                 });
-                self.editor_tab = EditorTab::Meter;
+                self.tools.meter = true;
                 self.compact_rhymes = true;
-                self.panels.outline_hidden[EditorTab::Meter as usize] = true;
+                self.panels.outline_hidden[EditorTab::Solo as usize] = true;
                 self.panels.pin_rhymes = true;
                 self.undo = vec![self.snapshot()];
                 self.redo = vec![self.snapshot()];
@@ -677,7 +787,9 @@ impl PoetApp {
             let _ = std::fs::create_dir_all(&directory);
             let report = match result {
                 Ok(()) => {
-                    if std::env::args().any(|arg| arg == "--smoke-cover") {
+                    if std::env::args().any(|arg| arg.starts_with("--smoke-rhythm")) {
+                        "PASS: editable text, shared analysis controls, meter and screenshot".into()
+                    } else if std::env::args().any(|arg| arg == "--smoke-cover") {
                         "PASS: separate UTF-8 files, reopened cover, paired gaps, tag change, new tag across 1:2 lyrics, undo/redo, paste before/after verse tag and screenshot".into()
                     } else if std::env::args().any(|arg| arg == "--smoke-files") {
                         "PASS: opened/recovered file saving, save-as, repeated save and failed write handling".into()
@@ -752,6 +864,7 @@ impl PoetApp {
                 }
                 self.replace_document(String::new(), None);
                 self.begin_open(path.clone(), storage::read_text(&path)?);
+                self.wait_for_metadata()?;
                 if self.cover_texts() != (original, draft)
                     || self.editor_tab != EditorTab::Cover
                     || self.is_dirty()
@@ -897,8 +1010,63 @@ impl PoetApp {
                 finish(ctx, Err("багажа missing from candidates".into()));
             }
         } else if self.smoke_stage == 1 && !self.search_loading && self.search_due.is_none() {
+            if let Some(mode) = std::env::args().find(|arg| arg.starts_with("--smoke-rhythm")) {
+                let draft = "[Куплет 1]\nНа двери висит замок,\nИ погасли огни.\nЯ оставил пару строк,\nТы их утром перечти.\n\n[Припев]\nДо зари, до первых птиц,\nДо последнего огня,\nНе листай пустых страниц,\nПросто выслушай меня.";
+                let source = "[Куплет 1]\nУ причала спит паром,\nДогорают фонари.\nМы с тобой ещё поём\nЗа минуту до зари.\n\n[Припев]\nЗа рекой встаёт рассвет,\nУплывают облака.\nТы помашешь мне в ответ\nС незнакомого мостка.";
+                let wide = mode.ends_with("-wide");
+                if wide {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                        1810., 1092.,
+                    )));
+                    let insert = |text: &str, extra: &str| {
+                        text.replacen("\n\n", &format!("\n{extra}\n\n"), 1)
+                    };
+                    self.replace_document(insert(draft, "До зари, до первых птиц я оставил пару строк.\nНе листай пустых страниц, лучше выслушай меня."), None);
+                    self.secondary_text = insert(source, "Ветер трогает стекло, за рекой встаёт рассвет.\nСтарый город тихо спит, догорают фонари.");
+                } else {
+                    self.replace_document(draft.into(), None);
+                    self.secondary_text = source.into();
+                }
+                self.right_chosen = true;
+                self.document_title = Some("До зари".into());
+                self.saved_title.clone_from(&self.document_title);
+                self.tools = storage::AnalysisOptions {
+                    stress: mode.contains("stress") || mode.contains("popup"),
+                    view: if mode.contains("columns") {
+                        storage::MeterView::Columns
+                    } else if mode.contains("words") {
+                        storage::MeterView::Syllables
+                    } else {
+                        storage::MeterView::Scheme
+                    },
+                    ..storage::AnalysisOptions::new_document()
+                };
+                self.panels.outline_hidden = [true; 4];
+                self.panels.rhymes_open = [false; 4];
+                self.panels.pin_outline = wide || mode.contains("narrow");
+                self.panels.pin_rhymes = wide || mode.contains("narrow");
+                if mode.contains("cover") {
+                    self.switch_tab(EditorTab::Cover);
+                }
+                self.requested_cursor = Some(
+                    core::byte_to_char(
+                        draft,
+                        draft
+                            .find(if mode.contains("popup") {
+                                "замок"
+                            } else {
+                                "огни"
+                            })
+                            .unwrap(),
+                    ) + 1,
+                );
+                self.schedule_stress();
+                self.smoke_stage = 56;
+                ctx.request_repaint();
+                return;
+            }
             if let Some(case) = columns_fixture() {
-                self.switch_tab(case.tab());
+                self.fixture(case.tab());
                 self.panels.pin_outline = true;
                 self.panels.pin_rhymes = true;
                 self.chosen = None;
@@ -935,10 +1103,10 @@ impl PoetApp {
             }
             if let Some((tab, verse, focus)) = quiet_fixture() {
                 self.replace_document(verse.into(), None);
-                self.switch_tab(tab);
+                self.fixture(tab);
                 self.panels.pin_outline = focus;
                 self.panels.pin_rhymes = focus;
-                if tab == EditorTab::Stress {
+                if tab == Fixture::Stress {
                     self.stress_marks.push(stress::Mark {
                         start: verse.find("ветер").unwrap(),
                         word: "ветер".into(),
@@ -975,10 +1143,10 @@ impl PoetApp {
                     "[Куплет 1]\n…Фыжобряк тихонько дышит,\nОблачённый ветром слышит.\n".into(),
                     None,
                 );
-                self.switch_tab(if meter_keys {
-                    EditorTab::Meter
+                self.fixture(if meter_keys {
+                    Fixture::Meter
                 } else {
-                    EditorTab::Stress
+                    Fixture::Stress
                 });
                 self.navigate_to(self.text.find("Фыжобряк").unwrap());
                 self.smoke_stage = 31;
@@ -987,8 +1155,12 @@ impl PoetApp {
             if std::env::args().any(|arg| arg == "--smoke-meter") {
                 let verse = METER_VERSE;
                 self.replace_document(verse.into(), None);
-                self.meter_symbols = std::env::args().any(|arg| arg == "--smoke-meter-symbols");
-                self.editor_tab = EditorTab::Meter;
+                self.tools.view = if std::env::args().any(|arg| arg == "--smoke-meter-symbols") {
+                    storage::MeterView::Scheme
+                } else {
+                    storage::MeterView::Syllables
+                };
+                self.tools.meter = true;
                 self.meter_line = Some(1);
                 self.navigate_to(self.text.find("Когда́").unwrap());
                 self.schedule_stress();
@@ -997,7 +1169,7 @@ impl PoetApp {
             }
             if std::env::args().any(|arg| arg == "--smoke-stress-dictionary") {
                 self.replace_document("[Куплет 1]\nИ выходит вместе с нами\n".into(), None);
-                self.editor_tab = EditorTab::Stress;
+                self.tools = Fixture::Stress.tools();
                 let start = self.text.find("выходит").unwrap();
                 let analysis = stress::analyze(&self.text, &[], self.lexicon.as_deref());
                 if analysis
@@ -1023,7 +1195,7 @@ impl PoetApp {
             }
             if std::env::args().any(|arg| arg == "--smoke-stress") {
                 self.replace_document("[Куплет 1]\n— «Старый замок на горе,\nЁжик прячется в траве».\n…Фыжобряк тихонько дышит,\nОблачённый ветром слышит.\n".into(), None);
-                self.editor_tab = EditorTab::Stress;
+                self.tools = Fixture::Stress.tools();
                 self.schedule_stress();
                 self.smoke_stage = 18;
                 return;
@@ -1165,6 +1337,72 @@ impl PoetApp {
             self.set_status("Проверено: словарь, поиск, замена, отмена и повтор.", false);
             self.smoke_started = Instant::now();
             self.smoke_stage = 2;
+        } else if self.smoke_stage == 56 {
+            if self.meter_analysis.is_none()
+                || self.history.as_ref().is_some_and(|h| h.pending > 0)
+                || (self.editor_tab == EditorTab::Cover
+                    && self
+                        .secondary_analysis
+                        .as_ref()
+                        .and_then(|a| a.meter.as_ref())
+                        .is_none())
+            {
+                ctx.request_repaint_after(Duration::from_millis(40));
+                return;
+            }
+            let mut labels = vec![
+                "Соло",
+                "Кавер",
+                "Ударения",
+                "Слоги",
+                "Размер",
+                "Схема",
+                "Колонки",
+                "По слогам",
+            ];
+            if self.tools.syllable_rows() {
+                labels.push("На");
+                if let Err(error) = check_syllable_rows(ctx, self) {
+                    finish(ctx, Err(error));
+                    return;
+                }
+            }
+            if self.editor_tab == EditorTab::Cover {
+                labels.extend(["Оригинал", "Ваш кавер", "7 / 6", "−1"]);
+            }
+            for label in labels {
+                if let Err(error) = visible_label(ctx, egui::LayerId::background(), label) {
+                    finish(ctx, Err(error));
+                    return;
+                }
+            }
+            if self.editor_tab == EditorTab::Cover {
+                let bounds = |title| visible_label(ctx, egui::LayerId::background(), title);
+                let check = || -> Result<(), String> {
+                    let count = bounds("7 / 6")?;
+                    let delta = bounds("−1")?;
+                    let difference = bounds("В кавере на 1 слог меньше")?;
+                    let history = bounds("История сохранена")?;
+                    if count.intersects(delta) || difference.right() + 12. > history.left() {
+                        return Err(format!("overlapping counts or status: {count:?} {delta:?} {difference:?} {history:?}"));
+                    }
+                    Ok(())
+                };
+                if let Err(error) = check() {
+                    finish(ctx, Err(error));
+                    return;
+                }
+            }
+            if let Err(error) = check_text_edges(ctx) {
+                finish(ctx, Err(error));
+                return;
+            }
+            if std::env::args().any(|arg| arg.contains("rhythm-popup")) {
+                self.open_stress_at_cursor(ctx);
+            }
+            self.smoke_started = Instant::now();
+            self.smoke_stage = 2;
+            ctx.request_repaint();
         } else if (32..=35).contains(&self.smoke_stage) {
             let (tab, verse, focus) = quiet_fixture().unwrap();
             let active = matches!(self.smoke_stage, 33 | 35);
@@ -1172,7 +1410,8 @@ impl PoetApp {
                 .poem_editor_id
                 .and_then(|id| egui::TextEdit::load_state(ctx, id))
                 .and_then(|state| state.cursor.char_range());
-            if self.editor_tab != tab
+            if self.editor_tab != EditorTab::Solo
+                || self.tools != tab.tools()
                 || self.text != verse
                 || self.focus_mode.active != active
                 || !cursor
@@ -1192,13 +1431,13 @@ impl PoetApp {
                 );
                 return;
             }
-            if (tab == EditorTab::Stress && self.stress_analysis.is_none())
-                || (tab == EditorTab::Meter && self.meter_analysis.is_none())
+            if (tab == Fixture::Stress && self.stress_analysis.is_none())
+                || (tab == Fixture::Meter && self.meter_analysis.is_none())
             {
                 ctx.request_repaint_after(Duration::from_millis(50));
                 return;
             }
-            if tab == EditorTab::Stress {
+            if tab == Fixture::Stress {
                 let tokens = &self.stress_analysis.as_ref().unwrap().tokens;
                 if !tokens.iter().any(|t| t.source == stress::Source::Manual)
                     || tokens.iter().any(|t| {
@@ -1251,7 +1490,7 @@ impl PoetApp {
             ctx.request_repaint();
         } else if self.smoke_stage == 31
             && self.stress_analysis.is_some()
-            && (self.editor_tab != EditorTab::Meter || self.meter_analysis.is_some())
+            && (!self.tools.meter || self.meter_analysis.is_some())
         {
             self.smoke_stage = if std::env::args().any(|arg| arg == "--smoke-find-keyboard") {
                 36
@@ -1277,7 +1516,7 @@ impl PoetApp {
             }
         } else if self.smoke_stage == 38 {
             if self.stress_selected.is_some()
-                || self.editor_tab != EditorTab::Meter
+                || !self.tools.meter
                 || self
                     .find
                     .active()
@@ -1300,7 +1539,7 @@ impl PoetApp {
         } else if self.smoke_stage == 29 {
             if self.stress_selected != self.text.find("Фыжобряк")
                 || (std::env::args().any(|arg| arg == "--smoke-meter-keyboard")
-                    && self.editor_tab != EditorTab::Meter)
+                    && !self.tools.meter)
             {
                 finish(ctx, Err("Ctrl+Enter missed unknown word".into()));
                 return;
@@ -1376,7 +1615,7 @@ impl PoetApp {
             let session: storage::Session =
                 serde_json::from_slice(&serde_json::to_vec(&self.recovery_session()).unwrap())
                     .unwrap();
-            if session.meter_overrides != self.meter_overrides || !session.meter_mode {
+            if session.meter_overrides != self.meter_overrides || !session.tools.meter {
                 finish(ctx, Err("meter recovery roundtrip failed".into()));
                 return;
             }
@@ -1418,7 +1657,7 @@ impl PoetApp {
             let session: storage::Session =
                 serde_json::from_slice(&serde_json::to_vec(&self.recovery_session()).unwrap())
                     .unwrap();
-            if session.stress_marks != self.stress_marks || !session.stress_mode {
+            if session.stress_marks != self.stress_marks || !session.tools.stress {
                 finish(ctx, Err("stress recovery roundtrip failed".into()));
                 return;
             }
@@ -1588,6 +1827,8 @@ impl PoetApp {
                 stress_marks: vec![],
                 cover_edit: None,
                 cover_position: None,
+                secondary_guard: None,
+                secondary: Default::default(),
                 meter_overrides: vec![],
             });
             self.stress_analysis = Some(Arc::new(stress::analyze(
@@ -1834,20 +2075,21 @@ impl PoetApp {
             self.smoke_started = Instant::now();
             self.smoke_stage = 2;
         } else if self.smoke_stage == 2
-            && (self.editor_tab != EditorTab::Stress || self.stress_analysis.is_some())
+            && (!self.tools.stress || self.stress_analysis.is_some())
             && self.smoke_started.elapsed() > Duration::from_millis(400)
         {
             if let Some(case) = columns_fixture() {
                 let tab = case.tab();
                 if self.search_loading
                     || self.search_due.is_some()
-                    || (tab == EditorTab::Meter && self.meter_analysis.is_none())
+                    || (tab == Fixture::Meter && self.meter_analysis.is_none())
                     || self.editor_scroll > 1.0
                 {
                     ctx.request_repaint_after(Duration::from_millis(50));
                     return;
                 }
-                if self.editor_tab != tab
+                if self.editor_tab != EditorTab::Solo
+                    || self.tools != tab.tools()
                     || !self.outline_visible()
                     || !self.rhymes_visible()
                     || self.candidates.is_empty()

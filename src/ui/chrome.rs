@@ -23,12 +23,7 @@ pub(super) fn outline_slot(ctx: &egui::Context) -> f32 {
         .clamp(*OUTLINE_RANGE.start(), *OUTLINE_RANGE.end())
 }
 
-const MODES: [(EditorTab, &str); 4] = [
-    (EditorTab::Format, "Форматирование"),
-    (EditorTab::Stress, "Ударения"),
-    (EditorTab::Meter, "Размер"),
-    (EditorTab::Cover, "Кавер"),
-];
+const MODES: [(EditorTab, &str); 2] = [(EditorTab::Solo, "Соло"), (EditorTab::Cover, "Кавер")];
 
 impl PoetApp {
     // Capture Ctrl+Tab before egui treats Tab as a focus traversal request.
@@ -65,11 +60,10 @@ impl PoetApp {
                             self.activate_tab((self.tabs.active + step) % count);
                         }
                         Key::Tab | Key::PageUp | Key::PageDown => {
-                            let back = *key == Key::PageUp || (*key == Key::Tab && modifiers.shift);
-                            let step = if back { MODES.len() - 1 } else { 1 };
-                            self.switch_tab(
-                                MODES[(self.editor_tab as usize + step) % MODES.len()].0,
-                            );
+                            self.switch_tab(match self.editor_tab {
+                                EditorTab::Solo => EditorTab::Cover,
+                                EditorTab::Cover => EditorTab::Solo,
+                            });
                         }
                         _ => return true,
                     }
@@ -88,8 +82,17 @@ impl PoetApp {
         if self.editor_tab != tab {
             if tab == EditorTab::Cover {
                 self.load_sibling_cover();
+                if self.opening.is_some() {
+                    return;
+                }
             }
             self.editor_tab = tab;
+            if self.secondary_active {
+                self.tabs.focus = true;
+            }
+            self.focus_mode.reveal_caret = true;
+            self.secondary_active = false;
+            self.stress_origin = None;
             self.folded_pins = FoldedPins::default();
             self.stress_selected = None;
             self.schedule_stress();
@@ -239,6 +242,110 @@ impl PoetApp {
         }
     }
 
+    fn analysis_status(&mut self, ui: &mut egui::Ui) {
+        let colors = palette(ui);
+        let active_word = self
+            .active_editor_id()
+            .and_then(|id| ui.data(|d| d.get_temp::<String>(id.with("stress_word"))));
+        let title = active_word
+            .as_deref()
+            .filter(|s| s.chars().count() <= 24)
+            .map_or_else(
+                || "Ударение в слове".to_owned(),
+                |s| format!("Ударение в «{s}»"),
+            );
+        let title = format!("{title}   Ctrl+Enter");
+        let button = ui.add_enabled(
+            active_word.is_some(),
+            egui::Button::new(RichText::new(title).size(12.).color(colors.muted)).frame(false),
+        );
+        if button
+            .on_hover_text("Выбрать ударение в слове под курсором.")
+            .on_disabled_hover_text("Поставьте курсор в многосложное слово.")
+            .clicked()
+        {
+            self.open_stress_at_cursor(ui.ctx());
+        }
+        let difference = self
+            .poem_editor_id
+            .and_then(|id| ui.data(|d| d.get_temp::<isize>(id.with("cover_difference"))));
+        let caption = |text: &str, color| {
+            ui.painter()
+                .layout_no_wrap(text.into(), FontId::proportional(12.), color)
+        };
+        let room = ui.available_width();
+        // Leave a clear gutter before history (and the dictionary indicator)
+        // even for reading fonts with very wide letters and word spaces.
+        let gutter = 24.;
+        if let Some(n) =
+            difference.filter(|_| self.editor_tab == EditorTab::Cover && self.tools.syllables)
+        {
+            let label = caption(&cover::difference_text(n), colors.accent);
+            let free = room - label.size().x - gutter;
+            if free >= 8. {
+                ui.add_space(free);
+                ui.label(label);
+            }
+        } else if self.tools.columns() {
+            let legend = [
+                (colors.meter_strong, colors.beat, "сильная позиция"),
+                (colors.meter_missed, colors.accent, "пропуск ударения"),
+                (
+                    colors.meter_extra,
+                    colors.extra,
+                    "ударение на слабой позиции",
+                ),
+            ]
+            .map(|(bg, ink, label)| (bg, ink, caption(label, colors.muted)));
+            let width = legend
+                .iter()
+                .map(|(_, _, text)| 16. + text.size().x + 2. * ui.spacing().item_spacing.x + 4.)
+                .sum::<f32>();
+            if room >= width + gutter + 8. {
+                ui.add_space(room - width - gutter);
+                for (bg, ink, label) in legend {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(16., 18.), egui::Sense::hover());
+                    ui.painter().rect_filled(rect, 2., bg);
+                    if ink == colors.accent {
+                        ui.painter()
+                            .circle_stroke(rect.center(), 3., Stroke::new(1.4_f32, ink));
+                    } else {
+                        ui.painter().vline(
+                            rect.center().x,
+                            rect.y_range().shrink(3.),
+                            Stroke::new(2.0_f32, ink),
+                        );
+                    }
+                    ui.label(label);
+                    ui.add_space(4.);
+                }
+            }
+        } else if self.tools.meter {
+            let legend = [
+                (Some(true), colors.beat, "ударный"),
+                (Some(false), colors.muted, "безударный"),
+                (None, colors.unresolved, "уточнить"),
+            ]
+            .map(|(state, color, text)| (state, color, caption(text, colors.muted)));
+            let width = legend
+                .iter()
+                .map(|(_, _, label)| 16. + label.size().x + 2. * ui.spacing().item_spacing.x + 4.)
+                .sum::<f32>();
+            let free = room - width - gutter;
+            if free >= 8. {
+                ui.add_space(free);
+                for (state, color, label) in legend {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(16., 18.), egui::Sense::hover());
+                    meter_grid::beat(ui.painter(), rect.center(), state, color);
+                    ui.label(label);
+                    ui.add_space(4.);
+                }
+            }
+        }
+    }
+
     pub(super) fn status_bar(&mut self, ctx: &egui::Context) {
         let colors = colors_for(ctx);
         let history_status = if self.history_error.is_some() {
@@ -248,6 +355,11 @@ impl PoetApp {
         } else {
             "История сохранена"
         };
+        let feedback = Duration::from_secs(6).saturating_sub(self.status_since.elapsed());
+        let show_message = !self.status.is_empty() && (self.status_is_error || !feedback.is_zero());
+        if show_message && !self.status_is_error {
+            ctx.request_repaint_after(feedback);
+        }
         // Reserve history and dictionary controls before laying out long messages.
         let spacing = &ctx.style().spacing;
         let panel_width = ctx.available_rect().width();
@@ -273,7 +385,16 @@ impl PoetApp {
             } else {
                 colors.muted
             };
-            fonts.layout(self.status.clone(), font, color, available)
+            fonts.layout(
+                if show_message {
+                    self.status.clone()
+                } else {
+                    String::new()
+                },
+                font,
+                color,
+                available,
+            )
         });
         let height = (message.size().y + 10.).clamp(34., 106.);
         egui::TopBottomPanel::bottom("status")
@@ -313,7 +434,9 @@ impl PoetApp {
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.add_space(10.0);
-                        if message.size().y <= ui.available_height() {
+                        if !show_message {
+                            self.analysis_status(ui);
+                        } else if message.size().y <= ui.available_height() {
                             ui.label(message);
                         } else {
                             egui::ScrollArea::vertical()
@@ -386,7 +509,7 @@ impl PoetApp {
         }
     }
 
-    pub(super) fn work_bar(&mut self, ctx: &egui::Context, outline: bool, rhymes: bool) {
+    pub(super) fn work_bar(&mut self, ctx: &egui::Context, outline: bool, rhymes: bool) -> bool {
         let colors = colors_for(ctx);
         egui::TopBottomPanel::top("editor_tools")
             .exact_height(HEADER_HEIGHT)
@@ -418,6 +541,9 @@ impl PoetApp {
                 row.shrink_clip_rect(header);
                 self.tabs(&mut row, strip.bottom() - 1.0 / ctx.pixels_per_point());
             });
+        let column = ctx
+            .available_rect()
+            .shrink2(egui::vec2(EDITOR_PADDING as f32, 0.));
         egui::TopBottomPanel::top("editor_commands")
             .exact_height(48.0)
             .frame(
@@ -427,8 +553,10 @@ impl PoetApp {
             )
             .show_separator_line(true)
             .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| self.edit_controls(ui));
-            });
+                ui.horizontal_centered(|ui| self.edit_controls(ui, column))
+                    .inner
+            })
+            .inner
     }
 
     fn tabs(&mut self, ui: &mut egui::Ui, baseline: f32) {
@@ -437,167 +565,258 @@ impl PoetApp {
         let group = ui.make_persistent_id("editor_modes");
         ctx.accesskit_node_builder(group, |node| {
             node.set_role(egui::accesskit::Role::TabList);
-            node.set_label("Режим редактирования");
+            node.set_label("Вид текста");
         });
-        ui.spacing_mut().item_spacing.x = 0.0;
-        // Base spacing on the narrowest editor, so folding a sidebar never
-        // shifts the tabs. Wide typefaces spend the extra padding first.
-        let measure = |size| {
-            MODES.map(|(_, title)| {
-                ui.painter().layout_no_wrap(
-                    title.into(),
-                    FontId::proportional(size),
-                    Color32::PLACEHOLDER,
-                )
-            })
+        let strip = ui.max_rect();
+        ui.painter().hline(
+            ui.clip_rect().x_range(),
+            baseline,
+            Stroke::new(1.0_f32, colors.rule),
+        );
+        let tools = [
+            ("Ударения", self.tools.stress, "Показать ударения. Нажмите знак над словом или Ctrl+Enter, чтобы уточнить его. Ctrl+C копирует текст с ударениями."),
+            ("Слоги", self.tools.syllables, "Считать слоги в каждой строке. Нажмите на число для разбора по слогам."),
+            ("Размер", self.tools.meter, "Показать ритм и стихотворный размер рядом с текстом."),
+        ];
+        let measure = |title: &str, size| {
+            ui.painter().layout_no_wrap(
+                title.into(),
+                FontId::proportional(size),
+                Color32::PLACEHOLDER,
+            )
         };
-        let mut labels = measure(16.0);
-        let budget = MIN_EDITOR_WIDTH - 2.0 * INSET - 3.0;
-        let width = |labels: &[Arc<egui::Galley>]| labels.iter().map(|l| l.size().x).sum::<f32>();
-        if width(&labels) > budget - 48.0 {
-            labels = measure(16.0 * (budget - 48.0) / width(&labels));
+        let budget = strip.width().min(MIN_EDITOR_WIDTH - INSET * 2.);
+        let titles = ["Соло", "Кавер", "Ударения", "Слоги", "Размер"];
+        let mut labels = titles.map(|s| measure(s, 15.));
+        let total = |labels: &[Arc<egui::Galley>]| labels.iter().map(|l| l.size().x).sum::<f32>();
+        let padding = 48.;
+        if total(&labels) + padding + 44. > budget {
+            labels = titles.map(|s| {
+                measure(
+                    s,
+                    (15. * (budget - padding - 44.) / total(&labels)).min(14.),
+                )
+            });
         }
-        let gap = ((budget - width(&labels)) / MODES.len() as f32).clamp(12.0, 40.0);
-        let mut labels = labels.into_iter();
-        let tabs = ctx.with_accessibility_parent(group, || {
-            MODES.map(|(tab, title)| {
-                let label = labels.next().unwrap();
-                let width = label.size().x + gap;
-                let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(width, 36.0), egui::Sense::hover());
-                let rect = rect.with_max_y(baseline);
+        let spare = (strip.width() - total(&labels) - 44.).max(0.);
+        let tab_inset = ((budget - total(&labels) - 44. - 18.) / 10.).clamp(3., 9.);
+        let tool_room = spare - tab_inset * 4. - 18.;
+        let icons = tool_room >= 104.;
+        let icon_space = if icons { 22. } else { 0. };
+        let inset = (tool_room / 6. - icon_space * 0.5).clamp(2., 11.);
+        let mid = strip.center().y;
+        let mut x = strip.left();
+        ctx.with_accessibility_parent(group, || {
+            for (index, (tab, title)) in MODES.into_iter().enumerate() {
+                let label = &labels[index];
+                let width = label.size().x + 22. + tab_inset * 2.;
+                let rect = egui::Rect::from_min_max(
+                    egui::pos2(x, mid - 20.),
+                    egui::pos2(x + width, baseline),
+                );
                 let response = ui.interact(rect, group.with(tab as usize), egui::Sense::click());
                 if response.clicked() {
                     self.switch_tab(tab);
+                    self.resume_typing(&ctx, &response);
                 }
-                (tab, title, label, response)
-            })
-        });
-        for (index, (tab, title, label, response)) in tabs.into_iter().enumerate() {
-            let active = self.editor_tab == tab;
-            response
-                .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title));
-            ctx.accesskit_node_builder(response.id, |node| {
-                node.set_role(egui::accesskit::Role::Tab);
-                node.set_selected(active);
-            });
-            let rect = response.rect;
-            let painter = ui.painter();
-            if active {
-                paint_active_tab(painter, rect, colors);
-            } else {
-                if index > 0 && self.editor_tab != MODES[index - 1].0 {
-                    painter.vline(
-                        rect.left(),
-                        rect.y_range().shrink(13.0),
-                        Stroke::new(1.0_f32, colors.rule),
+                let active = self.editor_tab == tab;
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title)
+                });
+                ctx.accesskit_node_builder(response.id, |node| {
+                    node.set_role(egui::accesskit::Role::Tab);
+                    node.set_selected(active);
+                });
+                let p = ui.painter();
+                let color = if active {
+                    colors.accent
+                } else if response.hovered() {
+                    colors.ink
+                } else {
+                    colors.muted
+                };
+                if active {
+                    p.rect_filled(
+                        rect.shrink2(egui::vec2(3., 0.)).with_min_y(baseline - 2.),
+                        0.,
+                        color,
                     );
                 }
-                if response.hovered() {
-                    painter.rect_filled(rect.shrink(4.0), 6.0, colors.surface);
+                if response.has_focus() {
+                    p.rect_stroke(
+                        rect.shrink(3.),
+                        5.,
+                        Stroke::new(1.5_f32, colors.accent),
+                        egui::StrokeKind::Inside,
+                    );
                 }
+                strip_icon(p, egui::pos2(x + tab_inset + 7., mid), index, color);
+                p.galley(
+                    egui::pos2(x + tab_inset + 22., mid - label.size().y * 0.5),
+                    label.clone(),
+                    color,
+                );
+                response.on_hover_text("Сменить вид · Ctrl+PageUp / Ctrl+PageDown");
+                x += width + 4.;
             }
-            if response.has_focus() {
-                painter.rect_stroke(
-                    rect.shrink(3.0),
-                    7.0,
-                    Stroke::new(1.5_f32, colors.accent),
+        });
+        x = strip.right() - total(&labels[2..]) - 3. * (2. * inset + icon_space) - 8.;
+        for (index, (title, enabled, hint)) in tools.into_iter().enumerate() {
+            let label = &labels[index + 2];
+            let width = label.size().x + 2. * inset + icon_space;
+            let rect = egui::Rect::from_min_size(egui::pos2(x, mid - 17.), egui::vec2(width, 34.));
+            let mut response = ui.interact(rect, group.with(title), egui::Sense::click());
+            let mut active = enabled;
+            if response.clicked() {
+                active = !active;
+                match index {
+                    0 => self.tools.stress = active,
+                    1 => self.tools.syllables = active,
+                    _ => self.tools.meter = active,
+                }
+                self.stress_selected = None;
+                self.stress_origin = None;
+                if index == 2 || (index == 0 && !self.tools.meter) {
+                    self.schedule_stress();
+                }
+                if index != 0 {
+                    self.focus_mode.reveal_caret = true;
+                }
+                self.save_layout();
+                self.resume_typing(&ctx, &response);
+                response.mark_changed();
+            }
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, active, title)
+            });
+            let p = ui.painter();
+            let color = if active {
+                colors.beat
+            } else if response.hovered() {
+                colors.ink
+            } else {
+                colors.muted
+            };
+            if active || response.hovered() {
+                p.rect_filled(
+                    rect,
+                    6.,
+                    if active {
+                        colors.meter_strong
+                    } else {
+                        colors.hover
+                    },
+                );
+            }
+            if response.has_focus() || (active && response.hovered()) {
+                p.rect_stroke(
+                    rect,
+                    6.,
+                    Stroke::new(1.0_f32, color),
                     egui::StrokeKind::Inside,
                 );
             }
-            painter.galley(
-                rect.center() - label.size() * 0.5 - egui::vec2(0.0, 2.0),
-                label,
-                if active { colors.accent } else { colors.ink },
+            if icons {
+                strip_icon(p, egui::pos2(x + inset + 7., mid), index + 2, color);
+            }
+            p.galley(
+                egui::pos2(x + inset + icon_space, mid - label.size().y * 0.5),
+                label.clone(),
+                color,
             );
-            response.on_hover_text("Сменить вкладку · Ctrl+Tab / Ctrl+Shift+Tab");
+            response.on_hover_text(hint);
+            x += width + 4.;
         }
     }
 
-    fn edit_controls(&mut self, ui: &mut egui::Ui) {
-        const FORMAT_LABEL: &str = "Расставить теги";
-        let available = ui.available_width();
-        let measure = |label: &str| {
-            ui.painter()
-                .layout_no_wrap(
-                    label.into(),
-                    egui::TextStyle::Button.resolve(ui.style()),
-                    Color32::PLACEHOLDER,
-                )
-                .size()
-                .x
-        };
-        let find = measure("Найти");
-        let meter = measure("По слогам") + measure("Схема");
-        let commands = (measure("Скопировать с ударениями") + 20.0)
-            .max(measure(FORMAT_LABEL))
-            .max(meter + measure("Настройки") + 32.0);
-        let compact =
-            available < 510.0 || meter + measure("Настройки размера") + find + 212.0 > available;
-        let padding = ui.spacing().button_padding;
-        if compact {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.spacing_mut().button_padding.x = 8.0;
-            // Leave the two 34 pt undo controls, help and search intact.
-            if commands + find + 122.0 > available {
-                ui.spacing_mut().button_padding.x = 5.0;
-                let size = (14.0 * (available - 112.0) / (commands + find))
-                    .floor()
-                    .clamp(11.0, 14.0);
-                ui.style_mut()
-                    .text_styles
-                    .insert(egui::TextStyle::Button, FontId::proportional(size));
+    pub(super) fn resume_typing(&self, ctx: &egui::Context, button: &egui::Response) {
+        if button.interact_pointer_pos().is_some() && !self.blocked() {
+            if let Some(id) = self.active_editor_id() {
+                ctx.memory_mut(|m| m.request_focus(id));
             }
         }
-        match self.editor_tab {
-            EditorTab::Format | EditorTab::Cover => {
-                let cover = self.editor_tab == EditorTab::Cover;
-                let detail = if cover {
-                    "Перенести структуру оригинала в ваш текст."
-                } else {
-                    "Вынести название песни и убрать разметку Markdown."
-                };
-                let hint = format!(
-                    "Найти припевы и разметить куплеты даже без пустых строк.\n\
-                     В припеве могут отличаться пара слов или целая строка.\n{detail}"
-                );
-                if ui.button(FORMAT_LABEL).on_hover_text(hint).clicked() {
-                    self.format_document();
-                }
-                if cover {
-                    let (left, right) = self.cover_texts();
-                    cover::summary(ui, left, right, compact);
-                }
-            }
-            EditorTab::Stress => {
-                if ui
-                    .add_enabled(
-                        self.stress_analysis.is_some(),
-                        egui::Button::new("Скопировать с ударениями"),
-                    )
-                    .on_hover_text("Скопировать выделенный фрагмент или весь текст · Ctrl+C")
-                    .clicked()
-                {
-                    self.copy_stress(ui.ctx());
-                }
-            }
-            EditorTab::Meter => {
-                ui.selectable_value(&mut self.meter_symbols, false, "По слогам");
-                ui.selectable_value(&mut self.meter_symbols, true, "Схема");
-                let settings = if compact {
-                    "Настройки"
-                } else {
-                    "Настройки размера"
-                };
-                ui.menu_button(settings, |ui| {
-                    ui.spacing_mut().button_padding = padding;
-                    self.meter_panel(ui);
-                })
-                .response
-                .on_hover_text("Настройки размера");
+    }
+
+    fn edit_controls(&mut self, ui: &mut egui::Ui, column: egui::Rect) -> bool {
+        let available = ui.available_width();
+        let compact = available < 660.;
+        let cover = self.editor_tab == EditorTab::Cover;
+        ui.spacing_mut().item_spacing.x = if compact { 4. } else { 8. };
+        ui.spacing_mut().button_padding.x = if compact { 6. } else { 10. };
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let copy = if compact {
+            "Копировать"
+        } else {
+            "Скопировать с ударениями"
+        };
+        let mut names = "Расставить тегиНайти".to_owned();
+        if self.tools.stress {
+            names.push_str(copy);
+        }
+        let natural = ui
+            .painter()
+            .layout_no_wrap(names, font.clone(), Color32::PLACEHOLDER)
+            .size()
+            .x;
+        let fixed = 68.
+            + if self.tools.stress { 20. } else { 0. }
+            + ui.spacing().button_padding.x * if self.tools.stress { 6. } else { 4. }
+            + ui.spacing().item_spacing.x * 7.;
+        if fixed + natural > available {
+            let size = (font.size * (available - fixed) / natural).floor().max(11.);
+            ui.style_mut()
+                .text_styles
+                .insert(egui::TextStyle::Button, FontId::proportional(size));
+        }
+        quiet_buttons(ui);
+        let hint = if cover {
+            "Найти припевы и перенести структуру оригинала в ваш текст."
+        } else {
+            "Найти припевы и разметить куплеты. Вынести название песни и убрать разметку Markdown."
+        };
+        if ui.button("Расставить теги").on_hover_text(hint).clicked() {
+            self.format_document();
+        }
+        if self.tools.stress {
+            let response = ui.button(copy).on_hover_text(
+                "Скопировать с ударениями выделенный фрагмент или весь текст активной колонки · Ctrl+C",
+            );
+            if response.clicked() {
+                self.copy_stress(ui.ctx());
             }
         }
         self.stress_help(ui);
+        if cover && self.tools.syllables && ui.available_width() > 255. {
+            let (left, right) = self.cover_texts();
+            cover::summary(ui, left, right, ui.available_width() < 340.);
+        }
+        // Leave room for undo, redo and search, even at wider font settings.
+        // Move the complete analysis group down together if it won't fit.
+        let actions = ui
+            .painter()
+            .layout_no_wrap("Найти".into(), font, colors_for(ui.ctx()).ink)
+            .size()
+            .x
+            + 2. * ui.spacing().button_padding.x
+            + 68.
+            + 5. * ui.spacing().item_spacing.x;
+        let mut slot = ui.available_rect_before_wrap();
+        slot.max.x -= actions;
+        let inline = column.width() > 850.
+            && (cover || self.tools.meter)
+            && slot.width() >= self.analysis_width(ui);
+        if inline {
+            let mut row = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("inline_analysis")
+                    .max_rect(slot)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            self.analysis_controls(&mut row, column);
+            ui.advance_cursor_after_rect(slot);
+        } else if self.tools.stress && ui.available_width() > 550. {
+            self.stress_summary(ui);
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             quiet_buttons(ui);
             if ui
@@ -614,53 +833,74 @@ impl PoetApp {
                 self.undo();
             }
         });
+        inline
     }
 }
-// A strip between mirrored curves fills the concave feet without seams at fractional DPI.
-fn paint_active_tab(painter: &egui::Painter, rect: egui::Rect, colors: &Palette) {
-    let mut mesh = egui::Mesh::default();
-    let mut left = Vec::new();
-    let mut right = Vec::new();
-    for top in [true, false] {
-        for step in 0..=8 {
-            let (s, c) = (std::f32::consts::FRAC_PI_2 * step as f32 / 8.0).sin_cos();
-            let (inset, y) = if top {
-                (10.0 * (1.0 - s), rect.top() + 10.0 * (1.0 - c))
+
+// Simple outline icons keep their alignment with any installed interface font.
+fn strip_icon(p: &egui::Painter, center: egui::Pos2, icon: usize, color: Color32) {
+    let at = |x, y| center + egui::vec2(x, y);
+    let stroke = Stroke::new(1.4_f32, color);
+    let line = |x, y, u, v| p.line_segment([at(x, y), at(u, v)], stroke);
+    match icon {
+        0 | 1 => {
+            let w = if icon == 0 { 5.5 } else { 7.5 };
+            p.rect_stroke(
+                egui::Rect::from_center_size(center, egui::vec2(2. * w, 13.)),
+                1.,
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            if icon == 1 {
+                line(0., -6., 0., 6.);
+                for x in [-5.5, 2.] {
+                    line(x, -2., x + 3.5, -2.);
+                    line(x, 1., x + 3., 1.);
+                }
             } else {
-                (-8.0 * (1.0 - c), rect.bottom() - 8.0 * (1.0 - s))
-            };
-            let a = egui::pos2(rect.left() + inset, y);
-            let b = egui::pos2(rect.right() - inset, y);
-            let i = mesh.vertices.len() as u32;
-            mesh.colored_vertex(a, colors.canvas);
-            mesh.colored_vertex(b, colors.canvas);
-            if i >= 2 {
-                mesh.add_triangle(i - 2, i - 1, i);
-                mesh.add_triangle(i, i - 1, i + 1);
+                line(-3.5, -2., 3.5, -2.);
+                line(-3.5, 1., 1.5, 1.);
             }
-            left.push(a);
-            right.push(b);
+        }
+        2 => {
+            line(-5., 6., 0., -4.);
+            line(0., -4., 5., 6.);
+            line(-3., 2., 3., 2.);
+            line(0., -6., 3., -9.);
+        }
+        3 => {
+            for (y, split) in [(-3., -1.), (1., 1.), (5., -3.)] {
+                line(-7., y, split - 1., y);
+                line(split + 1., y, 7., y);
+            }
+        }
+        _ => {
+            p.add(egui::epaint::CubicBezierShape::from_points_stroke(
+                [at(-8., -3.), at(-8., 5.), at(-1., 5.), at(-1., -3.)],
+                false,
+                Color32::TRANSPARENT,
+                stroke,
+            ));
+            line(2., 0., 8., 0.);
         }
     }
-    // Carry the separator around the active tab, leaving its bottom open to the editor.
-    let edge = painter.clip_rect();
-    left.push(egui::pos2(edge.left(), rect.bottom()));
-    right.push(egui::pos2(edge.right(), rect.bottom()));
-    mesh.add_colored_rect(
-        egui::Rect::from_min_max(
-            rect.left_bottom(),
-            rect.right_bottom() + egui::vec2(0.0, 1.0 / painter.pixels_per_point()),
-        ),
-        colors.canvas,
-    );
-    painter.add(mesh);
-    left.reverse();
-    left.extend(right);
-    painter.add(egui::Shape::line(left, Stroke::new(1.0_f32, colors.rule)));
+}
+
+// Measure with the font, padding and spacing of this row. Reserve the
+// same space when deciding to wrap a group and when laying out its buttons.
+pub(super) fn button_width(ui: &egui::Ui, label: &str) -> f32 {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    ui.painter()
+        .layout_no_wrap(label.into(), font, Color32::PLACEHOLDER)
+        .size()
+        .x
+        + 2. * ui.spacing().button_padding.x
+        + ui.spacing().item_spacing.x
+        + 2.
 }
 
 // Keep the hit area and keyboard focus border even when there is no fill at rest.
-fn quiet_buttons(ui: &mut egui::Ui) {
+pub(super) fn quiet_buttons(ui: &mut egui::Ui) {
     let inactive = &mut ui.visuals_mut().widgets.inactive;
     inactive.weak_bg_fill = Color32::TRANSPARENT;
     inactive.bg_stroke = Stroke::NONE;

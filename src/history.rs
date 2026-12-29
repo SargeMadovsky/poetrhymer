@@ -2,7 +2,7 @@
 use std::{
     collections::VecDeque,
     fs::{self, File},
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, Sender},
     thread::JoinHandle,
@@ -12,6 +12,19 @@ use std::{
 use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Annotations {
+    pub stress_marks: Vec<crate::stress::Mark>,
+    pub meter_overrides: Vec<crate::meter::Override>,
+}
+
+impl Annotations {
+    pub fn validate(&mut self, text: &str) {
+        crate::stress::retain_valid(text, &mut self.stress_marks);
+        crate::meter::retain_valid(text, &mut self.meter_overrides);
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Snapshot {
@@ -27,6 +40,20 @@ pub struct Snapshot {
     pub stress_marks: Vec<crate::stress::Mark>,
     #[serde(default)]
     pub meter_overrides: Vec<crate::meter::Override>,
+    #[serde(default)]
+    pub secondary: Annotations,
+    // A .cover and its companion TXT can change independently on disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_guard: Option<[u8; 32]>,
+}
+
+impl Snapshot {
+    // Undo entries carry their paired edit in memory. Persisted revisions
+    // need a matching companion before they can replace its annotations.
+    pub fn matches_secondary(&self, text: &str) -> bool {
+        self.secondary_guard
+            .is_none_or(|guard| guard == text_id(text))
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -47,11 +74,11 @@ pub enum Event {
     Saved,
     Error(String),
     Catalogue(Vec<Summary>),
-    Preview(String, Snapshot),
+    Preview(String, Box<Snapshot>),
 }
 
 enum Command {
-    Record(String, Snapshot, Option<PathBuf>, String, usize),
+    Record(String, Box<Snapshot>, Option<PathBuf>, String, usize),
     Catalogue,
     Checkpoint(Sender<Result<(), String>>),
     Preview(String),
@@ -65,6 +92,10 @@ pub struct History {
     worker: Option<JoinHandle<()>>,
     pub pending: usize,
     queued_bytes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+pub fn text_id(text: &str) -> [u8; 32] {
+    Sha256::digest(text.as_bytes()).into()
 }
 
 pub fn new_document() -> String {
@@ -126,7 +157,12 @@ fn read_revision(root: &Path, id: &str) -> Result<Snapshot, String> {
     if bytes.len() > 64 * 1024 * 1024 || hex::encode(Sha256::digest(&bytes)) != summary.hash {
         return Err("Повреждена ревизия: контрольная сумма не совпадает".into());
     }
-    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+    let mut snapshot: Snapshot = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    // Unpaired revisions (including those from before column annotations)
+    // must not clear notes on an original added later. In-memory undo states
+    // instead restore the companion and its annotations together.
+    snapshot.secondary_guard.get_or_insert_with(|| text_id(""));
+    Ok(snapshot)
 }
 
 const MAX_REVISION: usize = 64 * 1024 * 1024;
@@ -224,7 +260,7 @@ impl History {
                 }
                 match command {
                     Ok(Command::Record(document, snapshot, path, reason, size)) => {
-                        queue.push_back((document, snapshot, path, reason, size))
+                        queue.push_back((document, *snapshot, path, reason, size))
                     }
                     Ok(Command::Checkpoint(reply)) => {
                         let result = if queue.is_empty() {
@@ -240,7 +276,7 @@ impl History {
                     }
                     Ok(Command::Preview(id)) => {
                         let event = match read_revision(&root, &id) {
-                            Ok(snapshot) => Event::Preview(id, snapshot),
+                            Ok(snapshot) => Event::Preview(id, Box::new(snapshot)),
                             Err(e) => Event::Error(format!("Не удалось прочитать ревизию: {e}")),
                         };
                         let _ = events.send(event);
@@ -344,7 +380,7 @@ impl History {
             .tx
             .send(Command::Record(
                 document.into(),
-                snapshot,
+                Box::new(snapshot),
                 path,
                 reason.into(),
                 size.0,
@@ -439,12 +475,16 @@ fn append(
         hash: hex::encode(Sha256::digest(&bytes)),
         text_hash: Some(hex::encode(Sha256::digest(snapshot.text.as_bytes()))),
     };
-    let mut temp = tempfile::NamedTempFile::new_in(root).map_err(|e| e.to_string())?;
+    let temp = tempfile::NamedTempFile::new_in(root).map_err(|e| e.to_string())?;
+    // Buffer the JSON fields and compressed payload together. Flush errors
+    // must reach the checkpoint before the synced revision becomes visible.
+    let mut temp = BufWriter::new(temp);
     serde_json::to_writer(&mut temp, &summary).map_err(|e| e.to_string())?;
     temp.write_all(b"\n").map_err(|e| e.to_string())?;
     let mut encoder = ZlibEncoder::new(temp, Compression::fast());
     encoder.write_all(&bytes).map_err(|e| e.to_string())?;
     let temp = encoder.finish().map_err(|e| e.to_string())?;
+    let temp = temp.into_inner().map_err(|e| e.to_string())?;
     temp.as_file().sync_all().map_err(|e| e.to_string())?;
     temp.persist_noclobber(root.join(format!("{}.rev", summary.id)))
         .map_err(|e| e.to_string())?;
@@ -462,6 +502,8 @@ mod tests {
             title: Some("Песня".into()),
             rhyme_links: vec![],
             stress_marks: vec![],
+            secondary_guard: None,
+            secondary: Annotations::default(),
             meter_overrides: vec![],
         }
     }
@@ -599,6 +641,16 @@ mod tests {
         assert!(state.rhyme_links[0].is_valid(&state.text));
         assert_eq!(state.stress_marks.len(), 1);
         assert_eq!(state.stress_marks[0].vowel, Some(2));
+    }
+
+    #[test]
+    fn unpaired_revisions_cannot_clear_a_later_originals_marks() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = snapshot("Черновик");
+        let entry = append(dir.path(), 1, "doc", &state, None, "Набор").unwrap();
+        let revision = read_revision(dir.path(), &entry.id).unwrap();
+        assert!(revision.matches_secondary(""));
+        assert!(!revision.matches_secondary("Оригинал"));
     }
 
     #[test]

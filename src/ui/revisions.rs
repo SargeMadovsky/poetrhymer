@@ -258,13 +258,7 @@ impl PoetApp {
                 ui.add(
                     multiline_input(ui, &mut text)
                         .desired_width(ui.available_width())
-                        .font(
-                            if self.fonts.preferences.verse_face() == storage::DEFAULT_VERSE_FONT {
-                                egui::TextStyle::Monospace.resolve(ui.style())
-                            } else {
-                                verse_font(15.0)
-                            },
-                        ),
+                        .font(verse_font()),
                 );
             });
     }

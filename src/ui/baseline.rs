@@ -90,8 +90,7 @@ pub(crate) fn controls(ui: &mut Ui, wrap: bool, add: impl FnOnce(&mut Ui)) {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        configure_style, dictionary_stress_row, manual_stress_row, replacement_heading, EditorTab,
-        PoetApp,
+        configure_style, dictionary_stress_row, manual_stress_row, replacement_heading, PoetApp,
     };
     use super::*;
 
@@ -150,7 +149,7 @@ mod tests {
             let output = render(scale, |ui| {
                 ui.scope(|ui| {
                     ui.horizontal(|ui| {
-                        let logo = super::super::verse_font(28.0);
+                        let logo = super::super::fonts::heading(28.0);
                         ui.label(egui::RichText::new("poetrhymer").font(logo.clone()));
                         label(ui, "Новый текст", logo.clone());
                         right_buttons(ui, logo, |ui| {
@@ -249,7 +248,7 @@ mod tests {
     fn check_meter_popup(width: f32, button: &str) {
         let ctx = egui::Context::default();
         let mut app = PoetApp::new(&ctx, None);
-        app.editor_tab = EditorTab::Meter;
+        app.tools.meter = true;
         app.panels.pin_outline = true;
         app.panels.pin_rhymes = true;
         let stress = crate::stress::analyze(&app.text, &[], None);

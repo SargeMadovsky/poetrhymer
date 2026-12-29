@@ -190,7 +190,7 @@ pub(super) fn layout(ui: &egui::Ui, mut job: LayoutJob) -> Arc<Galley> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::{compact_written_accents, configure_style, layout_poem, verse_font};
+    use crate::ui::{compact_written_accents, configure_style, layout_poem};
 
     fn with_ui(scale: f32, mut test: impl FnMut(&egui::Ui)) {
         let ctx = egui::Context::default();
@@ -203,11 +203,6 @@ mod tests {
 
     fn poem(text: &str, width: f32) -> LayoutJob {
         let mut job = layout_poem(text, None, false);
-        for section in &mut job.sections {
-            if section.format.font_id.size == 21.0 {
-                section.format.font_id = verse_font(21.0);
-            }
-        }
         compact_written_accents(&mut job);
         job.wrap.max_width = width;
         job

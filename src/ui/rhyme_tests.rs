@@ -2,6 +2,9 @@ use super::*;
 use egui::containers::panel::PanelState;
 use egui::{Event, FullOutput, Rect};
 
+mod lyrics_sources;
+mod rhythm;
+
 struct Panel {
     ctx: egui::Context,
     app: PoetApp,
@@ -14,6 +17,7 @@ impl Panel {
         let mut app = PoetApp::new(&ctx, None);
         ctx.set_pixels_per_point(scale);
         // Consecutive DPI cases share the test thread's local history.
+        app.tools = storage::AnalysisOptions::default();
         app.replace_document(SAMPLE.to_owned(), None);
         app.select_word(app.text.find("фуража").unwrap());
         app.search_due = None;
@@ -48,6 +52,7 @@ impl Panel {
     }
 
     fn frame_after(&mut self, events: Vec<Event>, seconds: f64) -> FullOutput {
+        self.app.wait_for_metadata().unwrap();
         let mut input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, self.size)),
             time: Some(self.ctx.input(|i| i.time) + seconds),
@@ -62,6 +67,7 @@ impl Panel {
             }
             self.app.tool_shortcuts(ctx);
             self.app.workspace(ctx);
+            self.app.stress_window(ctx);
             self.app.font_window(ctx);
         })
     }
@@ -437,7 +443,26 @@ fn control_bounds(frame: &FullOutput, name: &str) -> Rect {
     )
 }
 
-fn assert_columns(panel: &Panel, frame: &FullOutput) -> [Rect; 3] {
+fn count_header(frame: &FullOutput) -> Rect {
+    let y = label(frame, "Оригинал").center().y;
+    visible(frame)
+        .find(|(s, r)| *s == "Слоги" && (r.center().y - y).abs() < 3.)
+        .unwrap()
+        .1
+}
+
+fn editing_views() -> [(EditorTab, bool, bool); 6] {
+    [
+        (EditorTab::Solo, false, false),
+        (EditorTab::Solo, true, false),
+        (EditorTab::Solo, false, true),
+        (EditorTab::Solo, true, true),
+        (EditorTab::Cover, false, false),
+        (EditorTab::Cover, true, true),
+    ]
+}
+
+fn assert_columns(panel: &Panel, frame: &FullOutput) -> [Rect; 2] {
     let tabs = panel_rect(panel, "editor_tools");
     let commands = panel_rect(panel, "editor_commands");
     let left = panel_rect(panel, "outline");
@@ -455,10 +480,11 @@ fn assert_columns(panel: &Panel, frame: &FullOutput) -> [Rect; 3] {
         &["Новый текст", "Открыть", "Сохранить", "Ещё"][..],
         &[
             "Структура",
-            "Форматирование",
-            "Ударения",
-            "Размер",
+            "Соло",
             "Кавер",
+            "Ударения",
+            "Слоги",
+            "Размер",
             "Рифмы",
         ][..],
     ] {
@@ -470,19 +496,28 @@ fn assert_columns(panel: &Panel, frame: &FullOutput) -> [Rect; 3] {
             previous = current;
         }
     }
-    let mut actions = match panel.app.editor_tab {
-        EditorTab::Cover => vec![label(frame, "Расставить теги")],
-        EditorTab::Format => vec![label(frame, "Расставить теги")],
-        EditorTab::Stress => vec![label(frame, "Скопировать с ударениями"), label(frame, "?")],
-        EditorTab::Meter => vec![
-            label(frame, "По слогам"),
-            label(frame, "Схема"),
-            visible(frame)
-                .find(|(s, _)| matches!(*s, "Настройки" | "Настройки размера"))
-                .expect("missing meter settings")
-                .1,
-        ],
-    };
+    let mut actions = vec![label(frame, "Расставить теги")];
+    if panel.app.tools.stress {
+        let button = visible(frame)
+            .find(|(s, _)| matches!(*s, "Копировать" | "Скопировать с ударениями"))
+            .expect("stress copy");
+        actions.extend([button.1, control_bounds(frame, "Справка по ударениям")]);
+    }
+    for name in ["Ударения", "Слоги", "Размер"] {
+        assert!(tabs.expand(0.5).contains_rect(control_bounds(frame, name)));
+    }
+    if panel.app.tools.meter {
+        let mode = label(frame, "Схема");
+        let words = label(frame, "По слогам");
+        let settings = visible(frame)
+            .find(|(s, _)| matches!(*s, "Настройки" | "Настройки размера"))
+            .unwrap()
+            .1;
+        assert!(
+            settings.right() <= mode.left() && mode.right() <= words.left(),
+            "{settings:?} {mode:?} {words:?}"
+        );
+    }
     actions.extend(["Отменить", "Повторить", "Найти"].map(|name| control_bounds(frame, name)));
     label(frame, "Найти");
     for rect in &actions {
@@ -497,7 +532,7 @@ fn assert_columns(panel: &Panel, frame: &FullOutput) -> [Rect; 3] {
             .all(|pair| pair[0].right() <= pair[1].left()),
         "{actions:?}"
     );
-    ["Форматирование", "Ударения", "Размер"].map(|name| {
+    ["Соло", "Кавер"].map(|name| {
         let rect = control_bounds(frame, name);
         assert!(tabs.expand(0.5).contains_rect(rect), "{tabs:?} {rect:?}");
         rect
@@ -662,12 +697,9 @@ fn check_resizing(preferences: storage::FontPreferences) {
             ] {
                 panel.size = egui::vec2(w, h);
                 let mut previous = None;
-                for tab in [
-                    EditorTab::Format,
-                    EditorTab::Stress,
-                    EditorTab::Meter,
-                    EditorTab::Cover,
-                ] {
+                for (tab, stress, meter) in editing_views() {
+                    panel.app.tools.stress = stress;
+                    panel.app.tools.meter = meter;
                     panel.app.switch_tab(tab);
                     let output = panel.frame(vec![]);
                     check_text_widths(&output);
@@ -704,8 +736,7 @@ fn wide_sidebars_shrink_for_the_editor_and_collapsing_them_keeps_tabs_in_place()
     let original_width = panel_rect(&panel, "editor_commands").width();
     for name in ["Структура", "Рифмы", "Рифмы", "Структура"] {
         let output = panel.click(name);
-        let current =
-            ["Форматирование", "Ударения", "Размер"].map(|tab| control_bounds(&output, tab));
+        let current = ["Соло", "Кавер"].map(|tab| control_bounds(&output, tab));
         assert_eq!(current, targets, "tabs shifted after toggling {name}");
         if !panel.app.outline_visible() || !panel.app.rhymes_visible() {
             assert!(panel_rect(&panel, "editor_commands").width() > original_width);
@@ -738,7 +769,7 @@ fn accessible_tabs_have_one_selection_and_preserve_the_editor_cursor() {
         .iter()
         .filter(|(_, n)| n.role() == Role::Tab)
         .collect();
-    assert_eq!(tabs.len(), 4);
+    assert_eq!(tabs.len(), 2);
     assert!(tabs.iter().all(|(id, _)| group.children().contains(id)));
     assert!(tree
         .nodes
@@ -746,9 +777,9 @@ fn accessible_tabs_have_one_selection_and_preserve_the_editor_cursor() {
         .any(|(_, n)| n.label() == Some("Текст стихотворения")));
     assert!(tabs
         .iter()
-        .any(|(_, n)| n.label() == Some("Форматирование") && n.is_selected() == Some(true)));
+        .any(|(_, n)| n.label() == Some("Соло") && n.is_selected() == Some(true)));
     let frame = panel.press(egui::Key::Tab, egui::Modifiers::COMMAND);
-    assert!(panel.app.editor_tab == EditorTab::Stress);
+    assert!(panel.app.editor_tab == EditorTab::Cover);
     let tree = frame.platform_output.accesskit_update.unwrap();
     assert_eq!(tree.focus, id.value().into());
     let cursor = egui::TextEdit::load_state(&panel.ctx, id)
@@ -761,10 +792,10 @@ fn accessible_tabs_have_one_selection_and_preserve_the_editor_cursor() {
         egui::Key::Tab,
         egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
     );
-    assert!(panel.app.editor_tab == EditorTab::Format);
+    assert!(panel.app.editor_tab == EditorTab::Solo);
     let target = tabs
         .iter()
-        .find(|(_, n)| n.label() == Some("Размер"))
+        .find(|(_, n)| n.label() == Some("Кавер"))
         .unwrap()
         .0;
     let frame = panel.frame(vec![Event::AccessKitActionRequest(ActionRequest {
@@ -780,20 +811,22 @@ fn accessible_tabs_have_one_selection_and_preserve_the_editor_cursor() {
         .collect();
     assert_eq!(selected.len(), 1);
     assert_eq!(selected[0].0, target);
-    assert!(panel.app.editor_tab == EditorTab::Meter);
+    assert!(panel.app.editor_tab == EditorTab::Cover);
 }
 
 #[test]
 fn keyboard_rhymes_wait_for_results_preview_cancel_apply_and_undo() {
     use egui::{Key, Modifiers};
-    for (tab, compact) in [
-        (EditorTab::Format, false),
-        (EditorTab::Stress, true),
-        (EditorTab::Meter, false),
+    for (stress, meter, compact) in [
+        (false, false, false),
+        (true, false, true),
+        (false, true, false),
+        (true, true, true),
     ] {
         let mut panel = Panel::new(1.);
         panel.ctx.enable_accesskit();
-        panel.app.switch_tab(tab);
+        panel.app.tools.stress = stress;
+        panel.app.tools.meter = meter;
         panel.app.compact_rhymes = compact;
         let editor = panel.app.poem_editor_id.unwrap();
         let index = core::byte_to_char(SAMPLE, SAMPLE.find("Заготовил").unwrap());
@@ -886,9 +919,7 @@ fn keyboard_preview_crosses_pages_and_returns_without_changing_text() {
 
 #[test]
 fn pinning_and_temporary_folding_keep_tab_positions_and_restore_preferences() {
-    let tabs = |frame: &FullOutput| {
-        ["Форматирование", "Ударения", "Размер"].map(|name| control_bounds(frame, name))
-    };
+    let tabs = |frame: &FullOutput| ["Соло", "Кавер"].map(|name| control_bounds(frame, name));
     for scale in [1., 1.25, 1.5] {
         let mut panel = Panel::new(scale);
         panel.ctx.enable_accesskit();
@@ -929,7 +960,7 @@ fn pinning_and_temporary_folding_keep_tab_positions_and_restore_preferences() {
         panel.f11();
         panel.f11();
         assert!(!panel.app.outline_visible() && !panel.app.rhymes_visible());
-        for name in ["Ударения", "Форматирование"] {
+        for name in ["Кавер", "Соло"] {
             let restored = panel.click(name);
             assert!(panel.app.outline_visible() && panel.app.rhymes_visible());
             assert_eq!(assert_columns(&panel, &restored), initial);
@@ -951,6 +982,8 @@ fn panel_controls_keep_tab_preferences_and_selected_rhyme() {
     panel.click("Рифмы");
     assert!(!panel.app.rhymes_visible() && !panel.app.outline_visible());
     panel.click("Ударения");
+    assert!(!panel.app.rhymes_visible() && !panel.app.outline_visible());
+    panel.click("Кавер");
     assert!(!panel.app.rhymes_visible() && panel.app.outline_visible());
     panel.click("Ещё");
     panel.click("Закрепить рифмы");
@@ -958,14 +991,14 @@ fn panel_controls_keep_tab_preferences_and_selected_rhyme() {
     panel.click("Ещё");
     panel.click("Размер");
     assert!(panel.app.rhymes_visible());
-    let output = panel.click("Форматирование");
+    let output = panel.click("Соло");
     assert!(!panel.app.outline_visible());
     assert_eq!(panel.app.chosen, Some(0));
     label(&output, "Заменить слово");
     panel.click("Рифмы");
     assert!(!panel.app.rhymes_visible());
     assert!(panel.app.recovery_session().panels.pin_rhymes);
-    assert!(panel.app.recovery_session().panels.outline_hidden[EditorTab::Format as usize]);
+    assert!(panel.app.recovery_session().panels.outline_hidden[EditorTab::Solo as usize]);
 
     // A click inside the final word must reopen the sidebar and leave the caret in the poem.
     let frame = panel.frame(vec![]);
@@ -993,7 +1026,7 @@ fn tag_button_converts_markdown_headings_and_supports_undo() {
     let mut panel = Panel::new(1.);
     let draft = "# Песня\n**Куплет 1**\nПервая строка\n## Припев\nВторая *строка*";
     panel.app.replace_document(draft.to_owned(), None);
-    panel.app.switch_tab(EditorTab::Format);
+    panel.app.switch_tab(EditorTab::Solo);
     panel.click("Расставить теги");
     assert_eq!(panel.app.document_title.as_deref(), Some("Песня"));
     assert_eq!(
@@ -1013,7 +1046,7 @@ fn tag_button_fills_missing_verses_in_the_outline_and_keeps_lyric_edits() {
     let second = "А звездолет по варпу шел,\nРевела плазма за кормой,";
     let draft = format!("{first}\n\n{chorus}\n\n{second}\n\n{chorus}");
     panel.app.replace_document(draft.clone(), None);
-    panel.app.switch_tab(EditorTab::Format);
+    panel.app.switch_tab(EditorTab::Solo);
     panel.app.panels.pin_outline = true;
     panel.app.stress_marks.push(stress::Mark {
         start: draft.find("тайнике").unwrap(),
@@ -1077,7 +1110,7 @@ fn tag_button_splits_continuous_lyrics_and_consecutive_choruses_on_both_tabs() {
 
 fn assert_tagging_on_both_tabs(draft: &str, original: &str, expected: &str) {
     let mut panel = Panel::new(1.);
-    for tab in [EditorTab::Format, EditorTab::Cover] {
+    for tab in [EditorTab::Solo, EditorTab::Cover] {
         panel.app.replace_document(draft.into(), None);
         panel.app.switch_tab(tab);
         if tab == EditorTab::Cover {
@@ -1118,7 +1151,7 @@ fn same_tag_command_on_format_and_cover_recognizes_plain_labels_and_missing_vers
     let expected = "[Куплет 1]\nЗа рекою свет\nНа дороге след\n\n[Припев]\nДень за днём\nМы идём\n\n[Куплет 2]\nДалеко рассвет\nНо сомнений нет\n\n[Припев]\nДень за днем!\nМы идём.";
     let mut panel = Panel::new(1.);
     panel.app.replace_document(source.into(), None);
-    panel.app.switch_tab(EditorTab::Format);
+    panel.app.switch_tab(EditorTab::Solo);
     panel.click("Расставить теги");
     assert_eq!(panel.app.text, expected);
     panel.app.undo();
@@ -1346,7 +1379,7 @@ fn auto_button_fits_next_to_the_field_and_restores_the_suggestion() {
 
 #[test]
 fn tab_outline_spans_the_editor_even_under_folded_panel_controls() {
-    let names = ["Форматирование", "Ударения", "Размер"];
+    let names = ["Соло", "Кавер"];
     for light in [false, true] {
         for scale in [1., 1.25, 1.5] {
             let mut panel = Panel::new(scale);
@@ -1362,41 +1395,44 @@ fn tab_outline_spans_the_editor_even_under_folded_panel_controls() {
                 {
                     panel.app.panels.outline_hidden = [!outline; 4];
                     panel.app.panels.rhymes_open = [rhymes; 4];
-                    for tab in [EditorTab::Format, EditorTab::Stress, EditorTab::Meter] {
+                    for tab in [EditorTab::Solo, EditorTab::Cover] {
                         panel.app.switch_tab(tab);
                         let frame = panel.frame(vec![]);
                         let tabs = names.map(|name| control_bounds(&frame, name));
                         assert_eq!(*previous.get_or_insert(tabs), tabs);
-                        let active = tabs[tab as usize];
+                        let active = tabs[usize::from(tab == EditorTab::Cover)];
                         let commands = panel_rect(&panel, "editor_commands");
                         let y = commands.top() - 1.0 / frame.pixels_per_point;
                         let close = |a: f32, b: f32| (a - b).abs() < 0.5;
-                        // Inspect the actual drawn path and its clip. A narrower tab layout
-                        // must not stop the line short of the command row on either side.
                         let complete = frame.shapes.iter().any(|shape| {
-                            let egui::Shape::Path(path) = &shape.shape else {
+                            let egui::Shape::LineSegment {
+                                points: [start, end],
+                                ..
+                            } = &shape.shape
+                            else {
                                 return false;
                             };
-                            let points = &path.points;
-                            if points.len() < 4 || path.closed {
-                                return false;
-                            }
-                            let start = points[0];
-                            let end = points[points.len() - 1];
                             close(start.x, commands.left())
                                 && close(end.x, commands.right())
                                 && close(start.y, y)
                                 && close(end.y, y)
-                                && shape.clip_rect.contains(start)
-                                && shape.clip_rect.contains(end)
-                                && points
-                                    .iter()
-                                    .any(|p| active.contains(*p) && close(p.y, active.top()))
-                                && !points
-                                    .iter()
-                                    .any(|p| active.x_range().contains(p.x) && close(p.y, y))
+                                && shape.clip_rect.contains(*start)
+                                && shape.clip_rect.contains(*end)
                         });
-                        assert!(complete, "incomplete tab outline at {size:?}, scale {scale}, outline {outline}, rhymes {rhymes}, active {active:?}");
+                        assert!(
+                            complete,
+                            "missing full-width divider at {size:?} and {scale}"
+                        );
+                        let underline = frame.shapes.iter().any(|shape| {
+                            let egui::Shape::Rect(rect) = &shape.shape else {
+                                return false;
+                            };
+                            rect.fill == colors_for(&panel.ctx).accent
+                                && close(rect.rect.bottom(), y)
+                                && close(rect.rect.center().x, active.center().x)
+                                && rect.rect.width() >= active.width() - 7.
+                        });
+                        assert!(underline, "missing active tab underline {active:?}");
                     }
                 }
             }
@@ -1641,7 +1677,8 @@ fn syllable_with_closing_punctuation_is_not_elided() {
             );
             panel.app.panels.pin_outline = true;
             panel.app.panels.pin_rhymes = true;
-            panel.app.switch_tab(EditorTab::Meter);
+            panel.app.tools.meter = true;
+            panel.app.tools.view = storage::MeterView::Syllables;
             let analysis = stress::analyze(&panel.app.text, &[], None);
             panel.app.meter_analysis = Some(Arc::new(meter::analyze(&panel.app.text, &analysis)));
             panel.app.stress_analysis = Some(Arc::new(analysis));
@@ -1785,7 +1822,7 @@ fn all_special_names_fit_in_both_menus_and_selection_uses_the_actual_face() {
                 panel.ctx.fonts(|f| {
                     let guard = f.lock();
                     let family = if index == 0 {
-                        verse_font(21.).family
+                        verse_font().family
                     } else {
                         egui::FontFamily::Proportional
                     };
@@ -2136,7 +2173,7 @@ fn cover_compares_pasted_lines_and_preserves_the_document() {
     let frame = panel.frame(vec![]);
     let left = label(&frame, "Оригинал");
     let right = label(&frame, "Ваш кавер");
-    let middle = label(&frame, "Слоги");
+    let middle = count_header(&frame);
     assert!(left.right() < middle.left() && middle.right() < right.left());
     panel.click_at(left.center() + egui::vec2(0., 45.));
     let original = "[Куплет]\nЁжик\n\nМолоко\nДом";
@@ -2154,7 +2191,7 @@ fn cover_compares_pasted_lines_and_preserves_the_document() {
     for pair in ["2 / 2", "3 / 2", "1 / –"] {
         assert!((label(&frame, pair).center().x - middle.center().x).abs() < 3.);
     }
-    panel.click("Форматирование");
+    panel.click("Соло");
     assert_eq!(panel.app.text, draft);
     panel.click("Кавер");
     assert_eq!(panel.app.recovery_session().original, original);
@@ -2199,16 +2236,13 @@ fn cover_wraps_independently_and_marks_estimates_at_the_draft() {
 
 #[test]
 fn adding_a_verse_renumbers_following_tags_and_keeps_the_caret() {
-    for tab in [
-        EditorTab::Format,
-        EditorTab::Stress,
-        EditorTab::Meter,
-        EditorTab::Cover,
-    ] {
+    for (tab, stress, meter) in editing_views() {
         let mut panel = Panel::new(1.);
         let before = "\n[Припев 7]\n[Куплет 1]\nЗима";
         panel.app.replace_document(before.into(), None);
         panel.app.right_chosen = true;
+        panel.app.tools.stress = stress;
+        panel.app.tools.meter = meter;
         panel.app.switch_tab(tab);
         panel.frame(vec![]);
         let id = panel.app.poem_editor_id.unwrap();
@@ -2248,12 +2282,12 @@ fn adding_a_verse_renumbers_following_tags_and_keeps_the_caret() {
 fn click_tag_in_every_editor() {
     const SOURCE: &str = "Ночь\n[Куплет 1]\nСвет\n[Куплет 2]\nДом";
     const OTHER: &str = "Слова\n[Припев]\nДом";
-    for (tab, secondary) in [
-        (EditorTab::Format, false),
-        (EditorTab::Stress, false),
-        (EditorTab::Meter, false),
-        (EditorTab::Cover, false),
-        (EditorTab::Cover, true),
+    for (tab, secondary, stress, meter) in [
+        (EditorTab::Solo, false, false, false),
+        (EditorTab::Solo, false, true, false),
+        (EditorTab::Solo, false, false, true),
+        (EditorTab::Cover, false, true, true),
+        (EditorTab::Cover, true, true, true),
     ] {
         let mut panel = Panel::new(1.);
         panel
@@ -2261,6 +2295,8 @@ fn click_tag_in_every_editor() {
             .replace_document(if secondary { OTHER } else { SOURCE }.into(), None);
         panel.app.right_chosen = true;
         panel.app.secondary_text = if secondary { SOURCE } else { OTHER }.into();
+        panel.app.tools.stress = stress;
+        panel.app.tools.meter = meter;
         panel.app.switch_tab(tab);
         panel.frame(vec![]);
         let id = if secondary {
@@ -2287,10 +2323,15 @@ fn click_tag_in_every_editor() {
                 .cursor
                 .char_range()
                 .unwrap();
-            assert_eq!(range.sorted().map(|c| c.index), [5, 15]);
+            assert_eq!(
+                range.sorted().map(|c| c.index),
+                [5, 15],
+                "secondary={secondary}, stress={stress}, meter={meter}"
+            );
         };
         click(&mut panel);
         panel.click("Бридж");
+        assert!(!panel.ctx.memory(|m| m.is_popup_open(id.with("tag_type"))));
         let check = |panel: &Panel, expected: &str| {
             if secondary {
                 assert_eq!(panel.app.secondary_text, expected);
@@ -2304,7 +2345,7 @@ fn click_tag_in_every_editor() {
         panel.app.undo();
         check(&panel, SOURCE);
         click(&mut panel);
-        let key = if secondary || tab == EditorTab::Meter {
+        let key = if secondary || meter {
             egui::Key::Delete
         } else {
             egui::Key::Backspace
@@ -2318,18 +2359,20 @@ fn click_tag_in_every_editor() {
 fn delete_whole_tag_in_every_editor() {
     use egui::{Key, Modifiers};
     let source = "Ночь\n[Припев]\nСвет";
-    for (tab, secondary) in [
-        (EditorTab::Format, false),
-        (EditorTab::Stress, false),
-        (EditorTab::Meter, false),
-        (EditorTab::Cover, false),
-        (EditorTab::Cover, true),
+    for (tab, secondary, stress, meter) in [
+        (EditorTab::Solo, false, false, false),
+        (EditorTab::Solo, false, true, false),
+        (EditorTab::Solo, false, false, true),
+        (EditorTab::Cover, false, true, true),
+        (EditorTab::Cover, true, true, true),
     ] {
         for (key, index) in [(Key::Backspace, 13), (Key::Delete, 5), (Key::Backspace, 8)] {
             let mut panel = Panel::new(1.);
             panel.app.replace_document(source.into(), None);
             panel.app.right_chosen = true;
             panel.app.secondary_text = source.into();
+            panel.app.tools.stress = stress;
+            panel.app.tools.meter = meter;
             panel.app.switch_tab(tab);
             panel.frame(vec![]);
             let id = if secondary {
@@ -2565,6 +2608,7 @@ fn cover_gaps_in_a_half_written_verse_keep_the_lyric_slots_and_survive_save() {
         fresh
             .app
             .request_action(PendingAction::Open(file), &fresh.ctx);
+        fresh.app.wait_for_metadata().unwrap();
         assert_eq!(fresh.app.cover_texts(), (a.as_str(), b.as_str()));
     }
 }
@@ -2698,6 +2742,7 @@ fn cover_new_tag_paste_follows_syllable_groups_in_either_direction() {
         fresh
             .app
             .request_action(PendingAction::Open(file), &fresh.ctx);
+        fresh.app.wait_for_metadata().unwrap();
         assert_eq!(fresh.app.cover_texts(), (a.as_str(), b.as_str()));
     }
 }
@@ -2927,7 +2972,7 @@ fn cover_keeps_short_original_close_to_counts_on_wide_screens() {
         {
             assert!((label(&frame, name).left() - x).abs() < 3.);
         }
-        assert!((label(&frame, "Слоги").center().x - counts.center().x).abs() < 3.);
+        assert!((count_header(&frame).center().x - counts.center().x).abs() < 3.);
     }
 }
 
@@ -2943,7 +2988,7 @@ fn cover_dividers_drag_resize_and_reset() {
     panel.app.switch_tab(EditorTab::Cover);
     panel.frame(vec![]);
     let initial = panel.frame(vec![]);
-    let center = label(&initial, "Слоги").center();
+    let center = count_header(&initial).center();
     let draft = label(&initial, "Ваш кавер").left();
     let press = |pos, pressed| Event::PointerButton {
         pos,
@@ -2958,21 +3003,21 @@ fn cover_dividers_drag_resize_and_reset() {
         panel.frame(vec![press(to, false)]);
         panel.frame(vec![Event::PointerGone])
     };
-    let moved = drag(&mut panel, center - egui::vec2(34., 0.), -60.);
-    assert!((label(&moved, "Слоги").center().x - center.x + 30.).abs() < 2.);
+    let moved = drag(&mut panel, center - egui::vec2(cover::GAP * 0.5, 0.), -60.);
+    assert!((count_header(&moved).center().x - center.x + 30.).abs() < 2.);
     assert!((label(&moved, "Ваш кавер").left() - draft).abs() < 2.);
-    let moved = drag(&mut panel, center + egui::vec2(34., 55.), 80.);
+    let moved = drag(&mut panel, center + egui::vec2(cover::GAP * 0.5, 55.), 80.);
     assert!((label(&moved, "Ваш кавер").left() - draft - 80.).abs() < 2.);
     assert!((label(&moved, "7 / 7").center().x - center.x - 10.).abs() < 2.);
     let saved = panel.app.recovery_session().panels.cover_columns.unwrap();
     panel.size.x = 980.;
     let resized = panel.frame(vec![]);
-    assert!(label(&resized, "Оригинал").right() < label(&resized, "Слоги").left());
-    assert!(label(&resized, "Слоги").right() < label(&resized, "Ваш кавер").left());
+    assert!(label(&resized, "Оригинал").right() < count_header(&resized).left());
+    assert!(count_header(&resized).right() < label(&resized, "Ваш кавер").left());
     assert_eq!(panel.app.panels.cover_columns, Some(saved));
     panel.size.x = 1500.;
     panel.frame(vec![]);
-    let at = center + egui::vec2(114., 0.);
+    let at = center + egui::vec2(cover::GAP * 0.5 + 80., 0.);
     for _ in 0..2 {
         panel.frame(vec![
             Event::PointerMoved(at),
@@ -2981,7 +3026,7 @@ fn cover_dividers_drag_resize_and_reset() {
         ]);
     }
     assert!(panel.app.panels.cover_columns.is_none());
-    assert_eq!(label(&panel.frame(vec![]), "Слоги").center(), center);
+    assert_eq!(count_header(&panel.frame(vec![])).center(), center);
     assert_eq!(panel.app.text, "Тихо светится река");
     assert_eq!(panel.app.secondary_text, "По волнам плывут огни");
 }
@@ -2999,18 +3044,18 @@ fn cover_opened_file_starts_left_and_can_move_or_copy() {
     panel.frame(vec![]);
     panel.click("Кавер");
     let frame = panel.frame(vec![]);
-    assert!(label(&frame, source).right() < label(&frame, "Слоги").left());
+    assert!(label(&frame, source).right() < count_header(&frame).left());
     assert_eq!(panel.app.cover_texts(), (source, ""));
     assert!(!panel.app.is_dirty());
-    panel.click("Форматирование");
+    panel.click("Соло");
     assert_eq!(panel.app.text, source);
     panel.click("Кавер");
     panel.click("Переместить вправо");
     assert_eq!(panel.app.cover_texts(), ("", source));
-    panel.click("Форматирование");
+    panel.click("Соло");
     panel.click("Кавер");
     let frame = panel.frame(vec![]);
-    assert!(label(&frame, source).left() > label(&frame, "Слоги").right());
+    assert!(label(&frame, source).left() > count_header(&frame).right());
     assert!(panel.app.recovery_session().right_chosen);
     let active = panel.app.tabs.active;
     panel.app.activate_tab(0);
@@ -3050,8 +3095,8 @@ fn cover_pasted_text_stays_left_while_writing_then_swaps() {
     panel.frame(vec![Event::Paste("Новый".into())]);
     panel.frame(vec![Event::Text(" текст".into())]);
     assert_eq!(panel.app.cover_texts(), ("Старый текст", "Новый текст"));
-    panel.click("Копировать вправо");
-    panel.click("Переместить вправо");
+    let filled = panel.frame(vec![]);
+    assert!(!visible(&filled).any(|(s, _)| matches!(s, "Копировать вправо" | "Переместить вправо")));
     assert_eq!(panel.app.cover_texts(), ("Старый текст", "Новый текст"));
     let revision = panel.app.revision;
     let undo = panel.app.undo.len();
@@ -3060,10 +3105,10 @@ fn cover_pasted_text_stays_left_while_writing_then_swaps() {
     assert_eq!(panel.app.revision, revision);
     assert_eq!(panel.app.undo.len(), undo);
     let frame = panel.frame(vec![]);
-    assert!(label(&frame, "Ваш кавер").right() < label(&frame, "Слоги").left());
-    assert!(label(&frame, "Оригинал").left() > label(&frame, "Слоги").right());
+    assert!(label(&frame, "Ваш кавер").right() < count_header(&frame).left());
+    assert!(label(&frame, "Оригинал").left() > count_header(&frame).right());
     assert!(panel.app.recovery_session().panels.cover_first);
-    panel.click("Форматирование");
+    panel.click("Соло");
     assert_eq!(panel.app.text, "Новый текст");
     panel.click("Кавер");
     assert_eq!(panel.app.cover_texts(), ("Старый текст", "Новый текст"));
@@ -3094,6 +3139,7 @@ fn cover_pair_opens_without_local_session_and_copy_alone_is_only_the_draft() {
     fresh
         .app
         .request_action(PendingAction::Open(copy.clone()), &fresh.ctx);
+    fresh.app.wait_for_metadata().unwrap();
     assert!(fresh.app.editor_tab == EditorTab::Cover);
     assert_eq!(fresh.app.cover_texts(), ("", right));
     assert!(fresh.app.document_title.is_none());
@@ -3103,15 +3149,16 @@ fn cover_pair_opens_without_local_session_and_copy_alone_is_only_the_draft() {
     fresh
         .app
         .request_action(PendingAction::Open(copy.clone()), &fresh.ctx);
+    fresh.app.wait_for_metadata().unwrap();
     assert_eq!(fresh.app.cover_texts(), (left, right));
     assert!(!fresh.app.is_dirty());
     fresh.frame(vec![]);
     let frame = fresh.frame(vec![]);
-    assert!(label(&frame, left).right() < label(&frame, "Слоги").left());
-    assert!(label(&frame, right).left() > label(&frame, "Слоги").right());
+    assert!(label(&frame, left).right() < count_header(&frame).left());
+    assert!(label(&frame, right).left() > count_header(&frame).right());
     fresh.app.secondary_text.push_str("Новая строка");
     assert!(fresh.app.is_dirty());
-    fresh.app.switch_tab(EditorTab::Format);
+    fresh.app.switch_tab(EditorTab::Solo);
     assert!(fresh.app.save(false));
     assert!(!fresh.app.is_dirty());
     let raw = storage::read_text(&copy).unwrap();
@@ -3123,6 +3170,7 @@ fn cover_pair_opens_without_local_session_and_copy_alone_is_only_the_draft() {
     fresh
         .app
         .request_action(PendingAction::Open(copy.clone()), &fresh.ctx);
+    fresh.app.wait_for_metadata().unwrap();
     assert!(fresh.app.editor_tab == EditorTab::Cover);
     fresh.app.activate_tab(0);
     fresh.app.activate_tab(1);
@@ -3152,6 +3200,7 @@ fn cover_file_keeps_one_sided_drafts_and_rejects_bad_input() {
         other
             .app
             .request_action(PendingAction::Open(path), &other.ctx);
+        other.app.wait_for_metadata().unwrap();
         assert_eq!(other.app.cover_texts(), panel.app.cover_texts());
         assert!(!other.app.is_dirty());
     }
@@ -3161,6 +3210,7 @@ fn cover_file_keeps_one_sided_drafts_and_rejects_bad_input() {
     panel
         .app
         .request_action(PendingAction::Open(bad), &panel.ctx);
+    panel.app.wait_for_metadata().unwrap();
     assert_eq!(id, panel.app.document_id);
     assert!(panel.app.status_is_error);
 }
@@ -3496,6 +3546,7 @@ fn cover_paste_at_compact_tag_roundtrips_with_unfinished_repeat() {
     fresh
         .app
         .request_action(PendingAction::Open(file), &fresh.ctx);
+    fresh.app.wait_for_metadata().unwrap();
     assert_eq!(fresh.app.cover_texts(), (source, expected));
 }
 
@@ -3633,7 +3684,7 @@ fn cover_template_keeps_original_primary_until_first_word() {
     panel.click("Расставить теги");
     assert_eq!(panel.app.cover_texts(), (data, template));
     assert!(!panel.app.right_chosen);
-    for tab in ["Форматирование", "Ударения", "Размер", "Кавер"] {
+    for tab in ["Соло", "Ударения", "Размер", "Кавер"] {
         panel.click(tab);
         assert_eq!(panel.app.text, data);
         assert_eq!(panel.app.snapshot().text, data);
@@ -3644,6 +3695,7 @@ fn cover_template_keeps_original_primary_until_first_word() {
     reopened
         .app
         .request_action(PendingAction::Open(project.clone()), &reopened.ctx);
+    reopened.app.wait_for_metadata().unwrap();
     assert_eq!(reopened.app.cover_texts(), (data, template));
     assert_eq!(reopened.app.text, data);
     assert!(!reopened.app.is_dirty());
@@ -3657,13 +3709,14 @@ fn cover_template_keeps_original_primary_until_first_word() {
     assert_eq!(reopened.app.cover_texts(), (data, draft));
     assert_eq!(reopened.app.snapshot().text, draft);
     assert!(reopened.app.status.contains("Кавер стал основным текстом"));
-    label(&reopened.frame(vec![]), "КАВЕР");
+    label(&reopened.frame(vec![]), "Ваш кавер");
     reopened.app.undo();
     assert_eq!(reopened.app.text, data);
     assert!(!reopened.app.right_chosen);
     reopened.app.redo();
-    reopened.click("Форматирование");
+    reopened.click("Соло");
     assert_eq!(reopened.app.text, draft);
+    label(&reopened.frame(vec![]), "Ваш кавер");
     assert!(reopened.app.save(false));
     assert_eq!(storage::read_text(&txt).unwrap(), data);
     assert_eq!(std::fs::read(&project).unwrap(), draft.as_bytes());
@@ -3681,7 +3734,7 @@ fn cover_tag_only_paste_does_not_promote_or_replace_the_original() {
     panel.frame(vec![Event::Paste("[Припев]\n\n[Бридж]".into())]);
     assert!(!panel.app.right_chosen);
     assert_eq!(panel.app.text, "Старый текст");
-    panel.click("Форматирование");
+    panel.click("Соло");
     assert_eq!(panel.app.text, "Старый текст");
     assert!(!formatter::has_lyrics(
         "\n Припев:\n## Куплет 2\n[Пауза]\n**Бридж**\n—"
@@ -3775,13 +3828,13 @@ fn txt_loads_sibling_only_on_entering_cover_and_keeps_edits() {
         .finish_open(txt.clone(), storage::read_text(&txt).unwrap(), None);
     let tabs = panel.app.tabs.active_count();
     panel.frame(vec![]);
-    assert!(panel.app.editor_tab == EditorTab::Format);
+    assert!(panel.app.editor_tab == EditorTab::Solo);
     assert_eq!(panel.app.cover_texts(), (source, ""));
     assert_eq!(panel.app.file_path.as_ref(), Some(&txt));
     panel.click("Кавер");
     let frame = panel.frame(vec![]);
-    assert!(label(&frame, source).right() < label(&frame, "Слоги").left());
-    assert!(label(&frame, draft).left() > label(&frame, "Слоги").right());
+    assert!(label(&frame, source).right() < count_header(&frame).left());
+    assert!(label(&frame, draft).left() > count_header(&frame).right());
     assert_eq!(panel.app.file_path.as_ref(), Some(&project));
     assert_eq!(panel.app.tabs.active_count(), tabs);
     assert!(!panel.app.is_dirty());
@@ -3791,7 +3844,7 @@ fn txt_loads_sibling_only_on_entering_cover_and_keeps_edits() {
         draft.chars().count(),
     );
     panel.frame(vec![Event::Text("!".into())]);
-    panel.click("Форматирование");
+    panel.click("Соло");
     panel.click("Кавер");
     assert_eq!(panel.app.cover_texts(), (source, "[Куплет]\nСвет!"));
     assert!(panel.app.save(false));
@@ -3808,13 +3861,13 @@ fn txt_cover_lookup_preserves_live_original_and_reuses_open_project() {
     panel.app.finish_open(txt.clone(), "Оригинал".into(), None);
     panel.app.switch_tab(EditorTab::Cover);
     assert_eq!(panel.app.cover_texts(), ("Оригинал", ""));
-    panel.app.switch_tab(EditorTab::Format);
+    panel.app.switch_tab(EditorTab::Solo);
     std::fs::write(&project, r#"{"version":1,"left":"#).unwrap();
     panel.app.switch_tab(EditorTab::Cover);
     assert!(panel.app.status_is_error);
     assert_eq!(panel.app.file_path.as_ref(), Some(&txt));
     assert_eq!(panel.app.cover_texts(), ("Оригинал", ""));
-    panel.app.switch_tab(EditorTab::Format);
+    panel.app.switch_tab(EditorTab::Solo);
     panel.app.text.push('!');
     panel.app.after_document_change("Правка");
     std::fs::write(
@@ -3823,6 +3876,7 @@ fn txt_cover_lookup_preserves_live_original_and_reuses_open_project() {
     )
     .unwrap();
     panel.press(egui::Key::PageUp, egui::Modifiers::COMMAND);
+    panel.app.wait_for_metadata().unwrap();
     assert_eq!(panel.app.cover_texts(), ("Оригинал!", "Перевод"));
     assert!(panel.app.is_dirty());
     panel.app.text.push('?');
@@ -3845,6 +3899,7 @@ fn cover_legacy_file_migrates_on_save_only_and_preserves_the_old_backup() {
     panel
         .app
         .request_action(PendingAction::Open(path.clone()), &panel.ctx);
+    panel.app.wait_for_metadata().unwrap();
     let (source, draft) = ("[Куплет]\nЗвезда", "[Куплет]\nВода\nЛуна\n");
     assert_eq!(panel.app.cover_texts(), (source, draft));
     assert_eq!(panel.app.document_title.as_deref(), Some("Заголовок"));
@@ -3874,6 +3929,7 @@ fn cover_does_not_adopt_an_external_txt_edit_as_its_saved_baseline() {
             panel
                 .app
                 .request_action(PendingAction::Open(path.clone()), &panel.ctx);
+            panel.app.wait_for_metadata().unwrap();
             if scenario == "parked" {
                 panel.app.request_action(PendingAction::New, &panel.ctx);
             }
@@ -3890,6 +3946,7 @@ fn cover_does_not_adopt_an_external_txt_edit_as_its_saved_baseline() {
             panel.app.refresh_cover_baseline(Some(&old.left));
         } else {
             panel.app.switch_tab(EditorTab::Cover);
+            panel.app.wait_for_metadata().unwrap();
         }
         assert_eq!(panel.app.cover_texts(), ("Исходный текст", "Кавер"));
         panel.app.text.push('!');
@@ -3915,7 +3972,7 @@ fn cover_reordering_preserves_roles_for_paste_analysis_and_both_files() {
     panel.frame(vec![]);
     panel.click("Поменять местами");
     let frame = panel.frame(vec![]);
-    let mid = label(&frame, "Слоги");
+    let mid = count_header(&frame);
     assert!(label(&frame, original).left() > mid.right());
     panel.click_at(label(&frame, "Ваш кавер").center() + egui::vec2(0., 45.));
     panel.frame(vec![Event::Paste("Луна\nДом".into())]);
@@ -3924,7 +3981,7 @@ fn cover_reordering_preserves_roles_for_paste_analysis_and_both_files() {
     assert!(label(&frame, draft).right() < mid.left());
     assert!(label(&frame, original).left() > mid.right());
     assert!(label(&frame, "2 / 1").center().y < label(&frame, "1 / 2").center().y);
-    for mode in ["Форматирование", "Ударения", "Размер", "Кавер"] {
+    for mode in ["Соло", "Ударения", "Размер", "Кавер"] {
         panel.click(mode);
         assert_eq!(panel.app.text, draft);
         assert_eq!(panel.app.snapshot().text, draft);

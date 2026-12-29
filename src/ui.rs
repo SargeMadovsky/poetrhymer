@@ -10,6 +10,7 @@ mod hanging;
 mod hints;
 mod lyrics;
 mod meter_grid;
+mod reading;
 mod revisions;
 #[cfg(test)]
 mod rhyme_tests;
@@ -51,6 +52,7 @@ const FORMATTED_DRAFT: &str =
     "[Куплет 1]\nНа рассвете над полями\nИ выходит вместе с нами\n\n[Припев]\nПой!\n";
 // Distance from the scroll area's left edge to the first letter, including input padding.
 const LINE_NUMBER_GUTTER: f32 = 30.0;
+const EDITOR_PADDING: i8 = 22;
 const MENU_ARROW_WIDTH: f32 = 8.0;
 const MORE_MENU: &str = "document_actions";
 
@@ -93,8 +95,9 @@ fn multiline_input<'a>(ui: &egui::Ui, text: &'a mut dyn egui::TextBuffer) -> egu
     egui::TextEdit::multiline(text).margin(ui.spacing().button_padding)
 }
 
-fn verse_font(size: f32) -> FontId {
-    FontId::new(size, egui::FontFamily::Name("verse".into()))
+// Both text editors and the syllable grid share the user's verse face and scale.
+fn verse_font() -> FontId {
+    FontId::new(18., egui::FontFamily::Name("verse".into()))
 }
 
 const RHYMES_WEBSITE: &str = "https://rifmovnik.ru/";
@@ -108,8 +111,14 @@ struct Selection {
     revision: u64,
 }
 
+#[derive(Clone)]
+struct Reading {
+    stress: Arc<stress::Analysis>,
+    meter: Option<Arc<meter::Analysis>>,
+}
+
 enum Background {
-    Stress(u64, Arc<stress::Analysis>, Option<Arc<meter::Analysis>>),
+    Stress(u64, Reading, Option<Reading>),
     Dictionary(u64, Result<(Arc<Lexicon>, Vec<String>), String>),
     Search(u64, Vec<core::Candidate>),
     UpdateCheck(Result<Option<crate::updater::Manifest>, String>),
@@ -122,7 +131,7 @@ enum PendingAction {
     Open(PathBuf),
     Close,
     Restart,
-    CopyRevision(DocumentState),
+    CopyRevision(Box<DocumentState>),
 }
 
 enum RestartState {
@@ -133,9 +142,7 @@ enum RestartState {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EditorTab {
     // Stable indices into the per-tab preferences in storage::Session.
-    Format = 0,
-    Stress = 1,
-    Meter = 2,
+    Solo = 0,
     Cover = 3,
 }
 
@@ -144,6 +151,9 @@ pub struct PoetApp {
     tabs: tabs::Documents,
     // Secondary column: the draft template until the first lyric, then the original.
     secondary_text: String,
+    secondary: history::Annotations,
+    secondary_active: bool,
+    secondary_analysis: Option<Reading>,
     lyrics: Option<lyrics::Search>,
     find: crate::find::DocumentFind,
     history: Option<history::History>,
@@ -167,7 +177,7 @@ pub struct PoetApp {
     folded_pins: chrome::FoldedPins,
     auto_rhymes: Option<EditorTab>,
     meter_scope: meter::Scope,
-    meter_symbols: bool,
+    tools: storage::AnalysisOptions,
     meter_line: Option<usize>,
     meter_overrides: Vec<meter::Override>,
     meter_analysis: Option<Arc<meter::Analysis>>,
@@ -229,6 +239,7 @@ pub struct PoetApp {
     rx: mpsc::Receiver<Background>,
     status: String,
     status_is_error: bool,
+    status_since: Instant,
     autosave_due: Option<Instant>,
     typing_due: Option<Instant>,
     typing_started: Instant,
@@ -294,8 +305,8 @@ impl PoetApp {
             fonts: Default::default(),
             panels: Default::default(),
             stress_marks: Vec::new(),
-            stress_mode: false,
-            meter_mode: false,
+            secondary: Default::default(),
+            tools: storage::AnalysisOptions::new_document(),
             cover_mode: false,
             original: String::new(),
             right_chosen: false,
@@ -366,6 +377,8 @@ impl PoetApp {
                                 || draft.snapshot.title != snapshot.title
                                 || draft.path != summary.path
                                 || draft.snapshot.stress_marks != snapshot.stress_marks
+                                || (draft.snapshot.secondary != snapshot.secondary
+                                    && snapshot.matches_secondary(&draft.original))
                                 || draft.snapshot.meter_overrides != snapshot.meter_overrides
                                 || draft.snapshot.rhyme_links != snapshot.rhyme_links
                             {
@@ -385,12 +398,17 @@ impl PoetApp {
                                 || session.document_title != snapshot.title
                                 || session.file_path != summary.path
                                 || session.stress_marks != snapshot.stress_marks
+                                || (session.secondary != snapshot.secondary
+                                    && snapshot.matches_secondary(&session.original))
                                 || session.meter_overrides != snapshot.meter_overrides
                                 || session.rhyme_links != snapshot.rhyme_links)
                         {
                             recovery_choice = Some((summary, snapshot));
                             (history::new_document(), fallback_path.clone())
                         } else {
+                            if snapshot.matches_secondary(&session.original) {
+                                session.secondary = snapshot.secondary;
+                            }
                             session.text = snapshot.text;
                             session.document_title = snapshot.title;
                             session.rhyme_links = snapshot.rhyme_links;
@@ -433,18 +451,17 @@ impl PoetApp {
             document_title: session.document_title,
             right_chosen: session.right_chosen,
             secondary_text: session.original,
+            secondary: session.secondary,
+            secondary_active: false,
+            secondary_analysis: None,
             lyrics: None,
             editor_tab: if session.cover_mode {
                 EditorTab::Cover
-            } else if session.meter_mode {
-                EditorTab::Meter
-            } else if session.stress_mode {
-                EditorTab::Stress
             } else {
-                EditorTab::Format
+                EditorTab::Solo
             },
             meter_scope: meter::Scope::Section,
-            meter_symbols: false,
+            tools: session.tools,
             meter_line: None,
             meter_overrides: session.meter_overrides,
             meter_analysis: None,
@@ -509,6 +526,7 @@ impl PoetApp {
                 String::new()
             },
             status_is_error: false,
+            status_since: Instant::now(),
             autosave_due: None,
             typing_due: None,
             typing_started: Instant::now(),
@@ -567,6 +585,7 @@ impl PoetApp {
         app.rhyme_links
             .retain(|link| link.matches_lines(&app.text, &app.parsed));
         stress::retain_valid(&app.text, &mut app.stress_marks);
+        app.secondary.validate(&app.secondary_text);
         meter::retain_valid(&app.text, &mut app.meter_overrides);
         if cfg!(test) || app.incoming_restart.is_some() {
             return app;
@@ -737,8 +756,8 @@ impl PoetApp {
             fonts: self.fonts.preferences.clone(),
             panels: self.panels,
             stress_marks: self.stress_marks.clone(),
-            stress_mode: self.editor_tab == EditorTab::Stress,
-            meter_mode: self.editor_tab == EditorTab::Meter,
+            secondary: self.secondary.clone(),
+            tools: self.tools,
             cover_mode: self.editor_tab == EditorTab::Cover,
             original: self.secondary_text.clone(),
             right_chosen: self.right_chosen,
@@ -748,7 +767,10 @@ impl PoetApp {
 
     fn record_revision(&mut self, reason: &str) {
         self.typing_due = None;
-        let snapshot = self.snapshot();
+        let mut snapshot = self.snapshot();
+        if !self.secondary_text.is_empty() {
+            snapshot.secondary_guard = Some(history::text_id(&self.secondary_text));
+        }
         let error = if let Some(history) = &mut self.history {
             match history.record(&self.document_id, snapshot, self.file_path.clone(), reason) {
                 Ok(()) => return,
@@ -812,7 +834,7 @@ impl PoetApp {
                 }
                 history::Event::Preview(id, snapshot) => {
                     if self.history_selected.as_deref() == Some(&id) {
-                        self.history_preview = Some(snapshot);
+                        self.history_preview = Some(*snapshot);
                     }
                 }
             }
@@ -910,7 +932,7 @@ impl PoetApp {
             if current {
                 self.restore_version(snapshot);
             } else {
-                self.request_action(PendingAction::CopyRevision(snapshot), ctx);
+                self.request_action(PendingAction::CopyRevision(Box::new(snapshot)), ctx);
             }
             self.show_history = false;
         }
@@ -985,6 +1007,7 @@ impl PoetApp {
     fn set_status(&mut self, message: impl Into<String>, error: bool) {
         self.status = message.into();
         self.status_is_error = error;
+        self.status_since = Instant::now();
         if self.focus_mode.active {
             self.focus_mode.feedback_until = Some(Instant::now() + Duration::from_secs(3));
         }
@@ -1073,12 +1096,13 @@ impl PoetApp {
     fn receive_background(&mut self) {
         while let Ok(message) = self.rx.try_recv() {
             match message {
-                Background::Stress(ticket, analysis, metrical)
+                Background::Stress(ticket, analysis, secondary)
                     if ticket == self.stress_ticket.load(Relaxed) =>
                 {
-                    self.meter_analysis = metrical;
+                    self.secondary_analysis = secondary;
+                    self.meter_analysis = analysis.meter;
                     self.stress_loading = false;
-                    self.stress_analysis = Some(analysis);
+                    self.stress_analysis = Some(analysis.stress);
                 }
                 Background::Dictionary(ticket, result) if ticket == self.dictionary_ticket => {
                     self.finish_dictionary_load(result);
@@ -1272,16 +1296,22 @@ impl PoetApp {
             title: self.document_title.clone(),
             rhyme_links: self.rhyme_links.clone(),
             stress_marks: self.stress_marks.clone(),
+            secondary_guard: None,
+            secondary: self.secondary.clone(),
             meter_overrides: self.meter_overrides.clone(),
         }
     }
 
     fn restore_snapshot(&mut self, state: DocumentState) {
+        if state.matches_secondary(&self.secondary_text) {
+            self.secondary = state.secondary;
+        }
         self.text = state.text;
         self.document_title = state.title;
         self.rhyme_links = state.rhyme_links;
         self.stress_marks = state.stress_marks;
         self.meter_overrides = state.meter_overrides;
+        self.secondary.validate(&self.secondary_text);
         meter::retain_valid(&self.text, &mut self.meter_overrides);
         self.parsed = Arc::new(core::parse_lines(&self.text));
         self.stress_text = self.text.clone();
@@ -1338,14 +1368,16 @@ impl PoetApp {
             return;
         }
         let mut previous = self.snapshot();
-        if main_right != self.right_chosen {
-            previous.cover_position = Some(self.right_chosen);
-            self.right_chosen = main_right;
+        if original.is_some() || main_right != self.right_chosen {
+            self.replace_columns(
+                &mut previous,
+                original.unwrap_or_else(|| self.secondary_text.clone()),
+                text,
+                main_right,
+            );
+        } else {
+            self.replace_tagged_text(text);
         }
-        if let Some(original) = original {
-            self.set_secondary(&mut previous, original);
-        }
-        self.replace_tagged_text(text);
         self.document_title = title;
         self.push_undo(previous);
         self.last_typing = None;
@@ -1383,6 +1415,8 @@ impl PoetApp {
             if self.secondary_text == after {
                 self.secondary_text = before.clone();
                 current.cover_edit = Some((after, before));
+            } else {
+                state.secondary = self.secondary.clone();
             }
         }
         self.restore_snapshot(state);
@@ -1670,7 +1704,7 @@ impl PoetApp {
             PendingAction::CopyRevision(snapshot) => {
                 self.park_tab();
                 self.replace_document(snapshot.text.clone(), None);
-                self.restore_snapshot(snapshot);
+                self.restore_snapshot(*snapshot);
                 self.saved_text = None;
                 self.saved_title = None;
                 self.after_document_change("Копия версии");
@@ -1700,6 +1734,8 @@ impl PoetApp {
         self.find = Default::default();
         self.stress_marks.clear();
         self.meter_overrides.clear();
+        self.secondary = Default::default();
+        self.secondary_active = false;
         self.meter_line = None;
         self.stress_text = text.clone();
         self.document_id = history::new_document();
@@ -1769,13 +1805,42 @@ impl PoetApp {
                                 let title = RichText::new(name)
                                     .font(title_font.clone())
                                     .color(colors.ink);
-                                if self.right_chosen {
-                                    ui.label(RichText::new("КАВЕР").size(12.).strong().color(colors.accent))
-                                        .on_hover_text("Основной текст — ваша версия. Оригинал доступен в режиме «Кавер».");
-                                }
-                                toolbar_title(ui, title, self.file_path.as_deref(), extra_height);
-                                if self.is_dirty() {
+                                let role = self.right_chosen && self.editor_tab == EditorTab::Solo;
+                                let dirty = self.is_dirty();
+                                let reserve = if dirty { 20. } else { 0. }
+                                    + if role {
+                                        ui.painter()
+                                            .layout_no_wrap(
+                                                "Ваш кавер".into(),
+                                                FontId::proportional(13.),
+                                                colors.muted,
+                                            )
+                                            .size()
+                                            .x
+                                            + 28.
+                                    } else {
+                                        0.
+                                    };
+                                ui.scope(|ui| {
+                                    ui.set_max_width((title_width - reserve).max(40.));
+                                    toolbar_title(
+                                        ui,
+                                        title,
+                                        self.file_path.as_deref(),
+                                        extra_height,
+                                    );
+                                });
+                                if dirty {
                                     ui.label(RichText::new("•").color(colors.accent));
+                                }
+                                if role {
+                                    ui.add(egui::Separator::default().vertical().shrink(6.));
+                                    ui.label(
+                                        RichText::new("Ваш кавер").size(13.).color(colors.muted),
+                                    )
+                                    .on_hover_text(
+                                        "Чтобы увидеть оригинал рядом, откройте «Кавер».",
+                                    );
                                 }
                             });
                             if let Some(date) = saved {
@@ -1925,8 +1990,9 @@ impl PoetApp {
         self.stress_ticket.fetch_add(1, Relaxed);
         self.stress_analysis = None;
         self.meter_analysis = None;
+        self.secondary_analysis = None;
         self.stress_loading = false;
-        self.stress_due = matches!(self.editor_tab, EditorTab::Stress | EditorTab::Meter)
+        self.stress_due = (self.tools.stress || self.tools.meter)
             .then(|| Instant::now() + Duration::from_millis(80));
     }
 
@@ -1938,96 +2004,47 @@ impl PoetApp {
         let text = self.text.clone();
         let lines = self.parsed.clone();
         let marks = self.stress_marks.clone();
-        let need_meter = self.editor_tab == EditorTab::Meter;
+        let need_meter = self.tools.meter;
+        let secondary = (self.editor_tab == EditorTab::Cover && !self.secondary_text.is_empty())
+            .then(|| {
+                (
+                    self.secondary_text.clone(),
+                    self.secondary.stress_marks.clone(),
+                )
+            });
         let lexicon = self.lexicon.clone();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         self.stress_loading = true;
         std::thread::spawn(move || {
-            let analysis =
-                stress::analyze_until(&text, &lines, &marks, lexicon.as_deref(), &obsolete);
+            let read = |text: &str, lines: &[core::LineInfo], marks: &[stress::Mark]| {
+                let stress = Arc::new(stress::analyze_until(
+                    text,
+                    lines,
+                    marks,
+                    lexicon.as_deref(),
+                    &obsolete,
+                ));
+                let meter = (need_meter && !obsolete())
+                    .then(|| Arc::new(meter::analyze_until(text, lines, &stress, &obsolete)));
+                Reading { stress, meter }
+            };
+            let primary = read(&text, &lines, &marks);
             if obsolete() {
                 return;
             }
-            let metrical = need_meter
-                .then(|| Arc::new(meter::analyze_until(&text, &lines, &analysis, &obsolete)));
+            let other =
+                secondary.map(|(text, marks)| read(&text, &core::parse_lines(&text), &marks));
             if obsolete() {
                 return;
             }
-            let _ = tx.send(Background::Stress(ticket, Arc::new(analysis), metrical));
+            let _ = tx.send(Background::Stress(ticket, primary, other));
             ctx.request_repaint();
         });
     }
 
-    fn set_word_stress(&mut self, start: usize, vowel: Option<usize>) {
-        let Some(token) = self
-            .stress_analysis
-            .as_ref()
-            .and_then(|analysis| {
-                analysis
-                    .tokens
-                    .iter()
-                    .find(|token| token.span.start == start)
-            })
-            .cloned()
-        else {
-            return;
-        };
-        if self.text.get(token.span.clone()) != Some(token.word.as_str())
-            || vowel.is_some_and(|v| v >= token.vowels.len())
-        {
-            return;
-        }
-        if self
-            .stress_marks
-            .iter()
-            .any(|mark| mark.start == start && mark.word == token.word && mark.vowel == vowel)
-        {
-            return;
-        }
-        let previous = self.snapshot();
-        self.stress_marks.retain(|mark| mark.start != start);
-        let mut word = token.word.clone();
-        // An accent already present in the source must be replaced, not drawn twice.
-        if word.contains('\u{301}') {
-            word = vowel.map_or_else(|| stress::clean(&word), |v| stress::accented(&word, v));
-            self.text.replace_range(token.span, &word);
-            stress::rebase(&self.stress_text, &self.text, &mut self.stress_marks);
-            meter::rebase(&self.stress_text, &self.text, &mut self.meter_overrides);
-            self.parsed = Arc::new(core::parse_lines(&self.text));
-            self.stress_text = self.text.clone();
-        }
-        self.stress_marks.push(stress::Mark { start, word, vowel });
-        let text_changed = previous.text != self.text;
-        self.push_undo(previous);
-        self.last_typing = None;
-        if text_changed {
-            self.after_document_change("Изменение ударения в тексте");
-        } else {
-            self.schedule_stress();
-            self.schedule_search();
-            self.autosave_due = Some(Instant::now() + Duration::from_millis(800));
-            self.record_revision("Ручное ударение");
-        }
-        self.stress_selected = Some(start);
-        self.set_status("Ударение сохранено в разметке. Ctrl+Z — отменить.", false);
-    }
-
-    fn reset_word_stress(&mut self, start: usize) {
-        if !self.stress_marks.iter().any(|mark| mark.start == start) {
-            return;
-        }
-        self.push_undo(self.snapshot());
-        self.stress_marks.retain(|mark| mark.start != start);
-        self.last_typing = None;
-        self.schedule_stress();
-        self.schedule_search();
-        self.autosave_due = Some(Instant::now() + Duration::from_millis(800));
-        self.record_revision("Автоматическое ударение");
-    }
-
     fn open_stress_at_cursor(&mut self, ctx: &egui::Context) {
-        let Some(id) = self.poem_editor_id else {
+        let Some(id) = self.active_editor_id() else {
             return;
         };
         let Some(range) =
@@ -2035,39 +2052,95 @@ impl PoetApp {
         else {
             return;
         };
-        let byte = core::char_to_byte(&self.text, range.primary.index);
+        let byte = core::char_to_byte(self.active_text(), range.primary.index);
         self.open_stress_at_byte(ctx, byte, None);
     }
 
-    fn word_stress_options(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &egui::Context,
-        token: &stress::Token,
-        vowels: &[usize],
-    ) {
-        ui.horizontal_wrapped(|ui| {
-            for &vowel in vowels {
-                let response = stress_option(
-                    ui,
-                    &token.word,
-                    vowel,
-                    token.selected == Some(vowel),
-                    token.choices.contains(&vowel),
-                    FontId::proportional(18.0),
-                );
-                if response.clicked() {
-                    self.set_word_stress(token.span.start, Some(vowel));
-                    self.close_stress_popup(ctx);
+    // If every vowel is a dictionary variant, the choices themselves double
+    // as the keyboard selector. Tab still reaches each alternative directly.
+    fn stress_picker(&mut self, ui: &mut egui::Ui, token: &stress::Token) -> Option<usize> {
+        let focus = std::mem::take(&mut self.stress_focus);
+        let initial = self.stress_origin.as_ref().map(|origin| origin.vowel);
+        let font = FontId::proportional(17.);
+        let width = ui
+            .painter()
+            .layout_no_wrap(
+                stress::clean(&token.word),
+                font.clone(),
+                Color32::PLACEHOLDER,
+            )
+            .size()
+            .x;
+        let choices_width =
+            (width + 2. * ui.spacing().button_padding.x + ui.spacing().item_spacing.x)
+                * token.choices.len() as f32;
+        let full = token.choices.len() == token.vowels.len()
+            && !token.choices.is_empty()
+            && choices_width < 330.;
+        let mut chosen = None;
+        let mut preview = None;
+        let hint =
+            "Выберите гласную мышью или стрелками. Enter применяет выбор, Esc закрывает окно.";
+        if full {
+            let bounds = egui::Rect::from_min_size(
+                ui.cursor().min,
+                egui::vec2(choices_width, baseline::button_height(ui)),
+            );
+            let mut group = ui.interact(
+                bounds,
+                ui.make_persistent_id("stress_choices"),
+                egui::Sense::focusable_noninteractive(),
+            );
+            let current = stress_keys::vowel_focus(
+                ui,
+                &mut group,
+                &token.word,
+                initial.or(token.selected),
+                focus,
+            );
+            if group.has_focus() {
+                preview = current;
+                if ui.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                        || i.consume_key(egui::Modifiers::NONE, egui::Key::Space)
+                }) {
+                    chosen = current;
                 }
             }
-        });
+        } else {
+            let (response, choice) =
+                manual_stress_word(ui, &token.word, token.selected, focus, initial);
+            response.on_hover_text(hint);
+            chosen = choice;
+        }
+        for &vowel in &token.choices {
+            let response = stress_option(
+                ui,
+                &token.word,
+                vowel,
+                token.selected == Some(vowel),
+                !full,
+                font.clone(),
+            );
+            if preview == Some(vowel) {
+                ui.painter().rect_stroke(
+                    response.rect,
+                    5.,
+                    Stroke::new(1.3_f32, palette(ui).accent),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            if response.clicked() {
+                chosen = Some(vowel);
+            }
+        }
+        chosen
     }
 
     fn close_stress_popup(&mut self, ctx: &egui::Context) {
         self.stress_selected = None;
         self.stress_focus = false;
-        if let Some(id) = self.poem_editor_id {
+        if let Some(id) = self.active_editor_id() {
             ctx.memory_mut(|memory| memory.request_focus(id));
         }
         self.restore_meter_focus(ctx);
@@ -2075,135 +2148,131 @@ impl PoetApp {
 
     fn stress_window(&mut self, ctx: &egui::Context) {
         let colors = colors_for(ctx);
-        let Some(start) = self
-            .stress_selected
-            .filter(|_| matches!(self.editor_tab, EditorTab::Stress | EditorTab::Meter))
-        else {
+        let Some(start) = self.stress_selected else {
             return;
         };
         if self.pending_action.is_some() {
             return;
         }
-        let token = self
-            .stress_analysis
-            .as_ref()
-            .and_then(|analysis| {
-                analysis
-                    .tokens
-                    .iter()
-                    .find(|token| token.span.start == start)
-            })
-            .cloned();
-        let mut open =
-            !ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-        egui::Window::new("Ударение в слове")
-            .id(egui::Id::new(windows::STRESS_ID))
-            .open(&mut open)
-            .fixed_pos(self.stress_popup_pos)
-            .constrain_to(ctx.screen_rect())
-            .default_width(310.0)
-            .resizable(false)
-            .collapsible(false)
+        let Some(token) = self.active_token(start) else {
+            self.close_stress_popup(ctx);
+            return;
+        };
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.close_stress_popup(ctx);
+            return;
+        }
+        let id = egui::Id::new(windows::STRESS_ID);
+        let screen = ctx.screen_rect();
+        let anchor = self.stress_popup_pos;
+        let mut pos = anchor - egui::vec2(78., 63.);
+        if pos.y < screen.top() {
+            pos.y = anchor.y + 45.;
+        }
+        let popup = egui::Window::new("Ударение в слове")
+            .id(id)
+            .title_bar(false)
+            .frame(
+                egui::Frame::popup(&ctx.style())
+                    .fill(colors.surface)
+                    .inner_margin(egui::Margin::symmetric(8, 7)),
+            )
+            .fixed_pos(pos)
+            .constrain_to(screen)
+            .auto_sized()
             .show(ctx, |ui| {
-                let Some(token) = token else {
-                    // Do not insert a newline in the poem while the chooser is loading.
-                    if let Some(id) = self.poem_editor_id {
-                        ctx.memory_mut(|memory| memory.surrender_focus(id));
+                ui.set_max_width(570.0_f32.min(screen.width() - 32.));
+                ui.spacing_mut().item_spacing.x = 4.;
+                ui.spacing_mut().button_padding.x = 8.;
+                chrome::quiet_buttons(ui);
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(vowel) = self.stress_picker(ui, &token) {
+                        self.set_word_stress(start, Some(vowel));
+                        self.close_stress_popup(ctx);
                     }
-                    ui.spinner();
-                    ui.label("Обновляем разметку…");
-                    return;
-                };
-                let (_, manual_choice) = manual_stress_word(
-                    ui,
-                    &token.word,
-                    token.selected,
-                    std::mem::take(&mut self.stress_focus),
-                    self.stress_origin.as_ref().map(|origin| origin.vowel),
-                );
-                if let Some(vowel) = manual_choice {
-                    self.set_word_stress(start, Some(vowel));
-                    self.close_stress_popup(ctx);
-                }
-                ui.label(match token.source {
-                    stress::Source::Manual => "Выбрано вручную",
-                    stress::Source::Dictionary => "Ударение из словаря",
-                    stress::Source::Text => "Ударение уже записано в тексте",
-                    stress::Source::Single => "Один слог. В строке слово может быть безударным.",
-                    stress::Source::Yo => "Подсказка по букве ё — проверьте составные слова",
-                    stress::Source::Ambiguous => "Несколько вариантов — выберите по смыслу",
-                    stress::Source::Unknown => "Нет в словаре — выберите ударную гласную",
-                });
-                if token.word.contains('\u{301}') {
-                    ui.label(
-                        RichText::new("Выбор другой гласной заменит знак в исходном слове.")
-                            .small()
-                            .color(colors.muted),
-                    );
-                }
-                if token.choices.is_empty() && token.source != stress::Source::Unknown {
-                    ui.label("Словарных вариантов нет.");
-                } else if !token.choices.is_empty() {
-                    ui.label("Из словаря Rhymes:");
-                    self.word_stress_options(ui, ctx, &token, &token.choices);
-                    if token
-                        .selected
-                        .is_some_and(|vowel| !token.choices.contains(&vowel))
+                    ui.add_space(2.);
+                    if ui
+                        .button(RichText::new("Без ударения").size(13.).color(colors.muted))
+                        .on_hover_text("Читать это слово без ударения")
+                        .clicked()
                     {
-                        ui.label("Текущий ручной выбор отсутствует в словаре.");
-                    }
-                }
-                ui.horizontal(|ui| {
-                    if ui.button("Без ударения").clicked() {
                         self.set_word_stress(start, None);
                         self.close_stress_popup(ctx);
                     }
                     if ui
-                        .add_enabled(
-                            self.stress_marks.iter().any(|mark| mark.start == start),
-                            egui::Button::new("Авто"),
-                        )
+                        .button(RichText::new("Авто").size(13.).color(colors.beat))
+                        .on_hover_text("Убрать ручную пометку и вернуться к автоматическому выбору")
                         .clicked()
                     {
                         self.reset_word_stress(start);
                         self.close_stress_popup(ctx);
                     }
+                    let close = ui.button(RichText::new("×").size(19.).color(colors.muted));
+                    close.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            true,
+                            "Закрыть без изменений",
+                        )
+                    });
+                    if close.on_hover_text("Закрыть · Esc").clicked() {
+                        self.close_stress_popup(ctx);
+                    }
                 });
-                ui.label(
-                    RichText::new(
-                        "Выберите гласную мышью или стрелками ← →\n\
-                         Enter — применить · Tab — далее · Esc — закрыть",
-                    )
-                    .small()
-                    .color(colors.muted),
-                );
+                if token.word.contains('\u{301}') {
+                    ui.label(
+                        RichText::new("Знак в исходном тексте будет заменён")
+                            .small()
+                            .color(colors.muted),
+                    );
+                }
             });
-        if !open {
-            self.close_stress_popup(ctx);
+        if let Some(popup) = popup {
+            // Let an outside press keep its own focus, including the other column.
+            if ctx.input(|i| {
+                i.pointer.any_pressed()
+                    && i.pointer
+                        .interact_pos()
+                        .is_some_and(|pos| !popup.response.rect.contains(pos))
+            }) {
+                self.stress_selected = None;
+                self.stress_focus = false;
+                self.stress_origin = None;
+            }
         }
     }
 
     fn copy_stress(&mut self, ctx: &egui::Context) {
         let analyzed;
-        let analysis = match self.stress_analysis.as_deref() {
+        let analysis = match self.active_stress() {
             Some(analysis) => analysis,
             None => {
-                analyzed = stress::analyze(&self.text, &self.stress_marks, self.lexicon.as_deref());
+                analyzed = stress::analyze(
+                    self.active_text(),
+                    self.active_marks(),
+                    self.lexicon.as_deref(),
+                );
                 &analyzed
             }
         };
         let selected = self
-            .poem_editor_id
+            .active_editor_id()
             .and_then(|id| egui::TextEdit::load_state(ctx, id))
             .and_then(|state| state.cursor.char_range())
             .filter(|range| range.primary.index != range.secondary.index)
             .map(|range| {
-                core::char_to_byte(&self.text, range.primary.index.min(range.secondary.index))
-                    ..core::char_to_byte(&self.text, range.primary.index.max(range.secondary.index))
+                core::char_to_byte(
+                    self.active_text(),
+                    range.primary.index.min(range.secondary.index),
+                )
+                    ..core::char_to_byte(
+                        self.active_text(),
+                        range.primary.index.max(range.secondary.index),
+                    )
             });
         let fragment = selected.is_some();
-        let range = selected.unwrap_or(0..self.text.len());
-        let text = stress::export_range(&self.text, analysis, range.clone());
+        let range = selected.unwrap_or(0..self.active_text().len());
+        let text = stress::export_range(self.active_text(), analysis, range.clone());
         let unresolved = analysis
             .tokens
             .iter()
@@ -2237,7 +2306,8 @@ impl PoetApp {
     }
 
     fn set_meter_override(&mut self, index: usize, choice: meter::Choice, feet: Option<usize>) {
-        let Some((start, guard)) = meter::anchor(&self.text, index, self.meter_scope) else {
+        let Some((start, guard)) = meter::anchor(self.active_text(), index, self.meter_scope)
+        else {
             return;
         };
         let feet = if matches!(choice, meter::Choice::Regular(_)) {
@@ -2245,7 +2315,7 @@ impl PoetApp {
         } else {
             None
         };
-        let old = self.meter_overrides.iter().find(|item| {
+        let old = self.active_overrides().iter().find(|item| {
             item.scope == self.meter_scope && item.start == start && item.guard == guard
         });
         if old.is_none() && choice == meter::Choice::Auto {
@@ -2256,11 +2326,16 @@ impl PoetApp {
         }
         self.push_undo(self.snapshot());
         self.last_typing = None;
-        self.meter_overrides.retain(|item| {
+        let overrides = if self.secondary_active {
+            &mut self.secondary.meter_overrides
+        } else {
+            &mut self.meter_overrides
+        };
+        overrides.retain(|item| {
             !(item.scope == self.meter_scope && item.start == start && item.guard == guard)
         });
         if choice != meter::Choice::Auto {
-            self.meter_overrides.push(meter::Override {
+            overrides.push(meter::Override {
                 scope: self.meter_scope,
                 start,
                 guard,
@@ -2274,7 +2349,11 @@ impl PoetApp {
     }
 
     fn meter_panel(&mut self, ui: &mut egui::Ui) {
-        let Some(analysis) = self.meter_analysis.clone() else {
+        if self.active_text().trim().is_empty() {
+            ui.label("Введите текст в выбранную колонку, чтобы определить размер.");
+            return;
+        }
+        let Some(analysis) = self.active_meter().cloned() else {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label("Анализируем размер…");
@@ -2294,9 +2373,9 @@ impl PoetApp {
             ui.label("Добавьте стихотворные строки для анализа размера.");
             return;
         };
-        let own = meter::anchor(&self.text, line.index, self.meter_scope)
+        let own = meter::anchor(self.active_text(), line.index, self.meter_scope)
             .and_then(|(start, guard)| {
-                self.meter_overrides.iter().find(|item| {
+                self.active_overrides().iter().find(|item| {
                     item.scope == self.meter_scope && item.start == start && item.guard == guard
                 })
             })
@@ -2369,8 +2448,8 @@ impl PoetApp {
     ) {
         let colors = palette(ui);
         let section = &analysis.sections[line.section];
-        let (detected, feet) = analysis.row_model(line, &self.meter_overrides);
-        let manual = meter::resolve(&self.text, line.index, &self.meter_overrides);
+        let (detected, feet) = analysis.row_model(line, self.active_overrides());
+        let manual = meter::resolve(self.active_text(), line.index, self.active_overrides());
         let provenance = manual.map_or(
             if matches!(section.detected, meter::Detection::Regular(_)) {
                 "авто секции"
@@ -2467,8 +2546,9 @@ impl PoetApp {
         if rhymes {
             self.rhyme_panel(ctx);
         }
+        let mut inline = false;
         if !self.focus_mode.active {
-            self.work_bar(ctx, outline, rhymes);
+            inline = self.work_bar(ctx, outline, rhymes);
             // A tab can have different panel preferences. Rebuild the columns
             // before presenting the new tab, without a frame of stale geometry.
             if outline != self.outline_visible() || rhymes != self.rhymes_visible() {
@@ -2479,14 +2559,23 @@ impl PoetApp {
         if self.smoke_test && matches!(self.smoke_stage, 22 | 23) {
             ctx.input_mut(|input| input.events.push(egui::Event::Copy));
         }
-        self.editor(ctx);
+        self.editor(ctx, inline);
         self.restore_meter_focus(ctx);
     }
 
-    fn editor(&mut self, ctx: &egui::Context) {
+    fn editor(&mut self, ctx: &egui::Context, inline: bool) {
         let colors = colors_for(ctx);
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(colors.canvas).inner_margin(22.0))
+            .frame(
+                egui::Frame::new()
+                    .fill(colors.canvas)
+                    .inner_margin(egui::Margin {
+                        left: EDITOR_PADDING,
+                        right: EDITOR_PADDING,
+                        top: if self.focus_mode.active { 22 } else { 8 },
+                        bottom: 12,
+                    }),
+            )
             .show(ctx, |root| {
                 let mut column = self.editor_column(root);
                 let ui = &mut column;
@@ -2498,20 +2587,11 @@ impl PoetApp {
                         self.requested_scroll = Some(core::byte_to_char(&self.text, offset));
                     }
                 }
-                if self.editor_tab == EditorTab::Stress && !self.focus_mode.active {
-                    self.stress_summary(ui);
-                }
-                let caption_slot = if self.editor_tab == EditorTab::Meter && !self.focus_mode.active
-                {
-                    meter_grid::legend(ui, self.meter_symbols)
-                } else {
-                    None
-                };
-                if self.editor_tab == EditorTab::Cover {
-                    self.cover_controls(ui);
+                if !self.focus_mode.active && !inline {
+                    self.analysis_controls(ui, ui.max_rect());
                 }
                 if ui.cursor().top() > ui.max_rect().top() {
-                    ui.add_space(16.0);
+                    ui.add_space(2.0);
                 }
                 let editor_id = ui.make_persistent_id(("poem_text", &self.document_id));
                 if self.tabs.focus {
@@ -2519,7 +2599,20 @@ impl PoetApp {
                     ctx.memory_mut(|m| m.request_focus(editor_id));
                 }
                 self.poem_editor_id = Some(editor_id);
+                if self.editor_tab == EditorTab::Cover
+                    && ctx.memory(|m| m.has_focus(self.secondary_editor_id()))
+                {
+                    self.secondary_active = true;
+                } else if ctx.memory(|m| m.has_focus(editor_id)) || self.requested_cursor.is_some()
+                {
+                    self.secondary_active = false;
+                }
                 if let Some(cursor) = self.requested_cursor.take() {
+                    let byte = core::char_to_byte(&self.text, cursor);
+                    self.meter_line = self
+                        .parsed
+                        .partition_point(|l| l.span.start <= byte)
+                        .checked_sub(1);
                     focus_poem_cursor(ctx, editor_id, cursor);
                 }
                 if self.editor_tab == EditorTab::Cover {
@@ -2557,8 +2650,10 @@ impl PoetApp {
                     self.smoke_stage += 1;
                 }
                 let editor_focused = ui.memory(|memory| memory.has_focus(editor_id));
-                let copy_with_stress = self.editor_tab == EditorTab::Stress
-                    && editor_focused
+                let copy_with_stress = self.tools.stress
+                    && (editor_focused
+                        || (self.secondary_active
+                            && ui.memory(|m| m.has_focus(self.secondary_editor_id()))))
                     && self.pending_action.is_none()
                     && ctx.input_mut(|input| {
                         let previous_len = input.events.len();
@@ -2636,91 +2731,123 @@ impl PoetApp {
                         self.document_title = Some(title);
                     }
                 }
-                let tab = self.editor_tab;
                 let selected = self
                     .selection
                     .as_ref()
-                    .filter(|_| {
-                        (!self.focus_mode.active && tab != EditorTab::Stress)
-                            || self.rhymes_visible()
-                    })
+                    .filter(|_| !self.focus_mode.active || self.rhymes_visible())
                     .map(|selection| selection.span.clone());
-                let stress_highlights = self
-                    .stress_analysis
-                    .clone()
-                    .filter(|_| self.editor_tab == EditorTab::Stress);
                 let analyzed_text = &self.stress_text;
                 let find = &self.find;
-                let inline_meter = self.editor_tab == EditorTab::Meter;
-                let syllables = inline_meter && !self.meter_symbols;
-                let hide_accents = self.editor_tab == EditorTab::Format;
+                let tools = self.tools;
+                let padding = ui.spacing().button_padding;
+                let cover = self.editor_tab == EditorTab::Cover;
+                let preview = cover && self.original_is_primary();
+                let show_numbers = !self.focus_mode.active || tools.meter;
+                let gutter = if show_numbers {
+                    (LINE_NUMBER_GUTTER - padding.x).max(0.)
+                } else {
+                    meter_grid::focus_inset(tools)
+                };
+                let room = ui.available_width() - gutter - 2. * padding.x - 12.;
+                let primary_left = preview != self.panels.cover_first;
+                let primary = meter_grid::Track {
+                    lines: &self.parsed,
+                    overrides: &self.meter_overrides,
+                    meter: self.meter_analysis.as_deref(),
+                    stress: self.stress_analysis.as_deref(),
+                    numbers: show_numbers && (!cover || primary_left),
+                    secondary: false,
+                };
+                let mut solo = meter_grid::Lane::solo(room, primary.longest(), tools);
+                if !cover {
+                    solo.fit_syllables(ui, [(self.text.as_str(), primary)]);
+                }
+                let active_line = self.meter_line.filter(|_| !self.secondary_active);
                 let hover_id = editor_id.with("hovered_rhyme");
                 let hovered = ui.data(|data| data.get_temp::<usize>(hover_id));
                 let mut layouter = |ui: &egui::Ui, text: &str, wrap_width: f32| {
                     let mut job = if text == analyzed_text {
-                        layout_parsed(text, selected.as_ref(), tab, hovered, &self.parsed, colors)
+                        layout_parsed(
+                            text,
+                            selected.as_ref(),
+                            active_line,
+                            hovered,
+                            &self.parsed,
+                            colors,
+                        )
                     } else {
-                        // The cached byte ranges refer to the text before this edit.
-                        layout_parsed(text, None, tab, None, &core::parse_lines(text), colors)
+                        layout_parsed(text, None, None, None, &core::parse_lines(text), colors)
                     };
-                    for part in &mut job.sections {
-                        if part.format.font_id.size == 21.0 {
-                            part.format.font_id = verse_font(21.0);
-                        } else if part.format.font_id.size == 17.0 {
-                            part.format.font_id = fonts::verse_detail(17.0);
+                    if preview {
+                        for part in &mut job.sections {
+                            if part.format.color == colors.ink {
+                                part.format.color = colors.rhyme_medium;
+                            }
                         }
                     }
                     if text == analyzed_text {
-                        if let Some(analysis) = &stress_highlights {
-                            highlight_unresolved(&mut job, analysis, colors);
-                        }
                         find.highlight(&mut job, colors);
                     }
-                    // Only an analyzed grid requires one row per verse. Keep the
-                    // temporary editable text visible while the analysis runs.
-                    let grid = self
-                        .meter_analysis
-                        .as_deref()
-                        .filter(|_| text == analyzed_text);
-                    job.wrap.max_width = if inline_meter && grid.is_some() {
-                        f32::INFINITY
-                    } else {
-                        wrap_width
-                    };
+                    job.wrap.max_width = wrap_width;
                     compact_written_accents(&mut job);
-                    if syllables {
-                        meter_grid::layout_syllables(ui, job, grid)
+                    // The grid places punctuation inside each syllable. Both editors
+                    // can use the full column width for section names and other labels.
+                    let base = if tools.syllable_rows() {
+                        ui.fonts(|fonts| fonts.layout_job(job))
                     } else {
                         hanging::layout(ui, job)
+                    };
+                    if cover {
+                        base
+                    } else if text == analyzed_text {
+                        solo.space(ui, base, &primary)
+                    } else {
+                        solo.space(
+                            ui,
+                            base,
+                            &meter_grid::Track {
+                                lines: &core::parse_lines(text),
+                                meter: None,
+                                ..primary
+                            },
+                        )
                     }
                 };
                 let mut clicked_position = None;
-                let mut stress_hit = None;
                 let mut changed = false;
                 let mut edit = None;
-                let padding = ui.spacing().button_padding;
-                let cover = tab == EditorTab::Cover;
-                let show_numbers = !cover && (!self.focus_mode.active || inline_meter);
-                let gutter = if show_numbers {
-                    (LINE_NUMBER_GUTTER - padding.x).max(0.0)
+                let secondary_lines = if cover {
+                    core::parse_lines(&self.secondary_text)
                 } else {
-                    0.0
+                    Vec::new()
                 };
-                let preview = cover && self.original_is_primary();
                 let mut secondary_edit = None;
                 let mut tag_change = None;
                 let pair = cover.then(|| {
                     let before = self.panels.cover_columns;
+                    let other = self.secondary_analysis.as_ref();
                     let pair = cover::Pair::new(
                         ui,
                         &self.text,
                         &self.secondary_text,
-                        if preview {
-                            cover::Column::Original
-                        } else {
-                            cover::Column::Cover
+                        cover::View {
+                            primary_role: if preview {
+                                cover::Column::Original
+                            } else {
+                                cover::Column::Cover
+                            },
+                            cover_first: self.panels.cover_first,
+                            tools,
+                            primary,
+                            secondary: meter_grid::Track {
+                                secondary: true,
+                                lines: &secondary_lines,
+                                overrides: &self.secondary.meter_overrides,
+                                meter: other.and_then(|a| a.meter.as_deref()),
+                                stress: other.map(|a| a.stress.as_ref()),
+                                numbers: show_numbers && !primary_left,
+                            },
                         },
-                        self.panels.cover_first,
                         &mut self.panels.cover_columns,
                         &mut layouter,
                     );
@@ -2734,32 +2861,43 @@ impl PoetApp {
                         if pair.primary.text() == text {
                             return pair.primary.clone();
                         }
+                        let base = layouter(ui, text, width);
+                        return pair.lane.space(
+                            ui,
+                            base,
+                            &meter_grid::Track {
+                                lines: &core::parse_lines(text),
+                                meter: None,
+                                ..primary
+                            },
+                        );
                     }
                     layouter(ui, text, width)
                 };
-                let editor_width = (ui.available_width() - gutter - 2.0 * padding.x).max(80.0);
+                let lane = pair.as_ref().map_or(&solo, |pair| &pair.lane);
+                let editor_width = pair.as_ref().map_or(solo.text_width, |pair| pair.width);
                 // Keep blank space clickable without scrolling a short poem past its last line.
                 let editor_height = ui.available_height().floor();
-                let mut meter_hit = None;
-                let scroll_output = egui::ScrollArea::new([inline_meter, true])
+                let scroll_output = egui::ScrollArea::vertical()
                     .id_salt(("poem_scroll", &self.document_id))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        let mut overlay =
+                            meter_grid::Overlay::begin(ui, self.meter_line, self.secondary_active);
                         ui.horizontal_top(|ui| {
+                            let command_start = ctx.output(|output| output.commands.len());
                             if let Some(pair) = &pair {
                                 secondary_edit = pair.show_secondary(
                                     ui,
                                     &mut self.secondary_text,
                                     editor_height,
                                     &self.document_id,
+                                    &mut overlay,
                                     &mut tag_change,
                                 );
                             } else {
                                 ui.add_space(gutter);
                             }
-                            let command_start = ctx.output(|output| output.commands.len());
-                            let meter_view = inline_meter
-                                .then(|| meter_grid::View::begin(ui, self.meter_symbols));
                             tag_menu::prepare_delete(ctx, editor_id, &self.text);
                             let output = multiline_input(
                                 ui,
@@ -2769,14 +2907,8 @@ impl PoetApp {
                                 },
                             )
                             .id(editor_id)
-                            .font(verse_font(21.0))
-                            .desired_width(if let Some(pair) = &pair {
-                                pair.width
-                            } else if inline_meter {
-                                editor_width
-                            } else {
-                                f32::INFINITY
-                            })
+                            .font(verse_font())
+                            .desired_width(editor_width)
                             .desired_rows(1)
                             .min_size(egui::vec2(0.0, editor_height))
                             .frame(false)
@@ -2795,11 +2927,7 @@ impl PoetApp {
                             let over = output
                                 .response
                                 .hover_pos()
-                                .filter(|_| {
-                                    !output.response.changed()
-                                        && tab != EditorTab::Stress
-                                        && !syllables
-                                })
+                                .filter(|_| !output.response.changed())
                                 .and_then(|pos| {
                                     verse_style::hovered_word(
                                         &output.galley,
@@ -2814,7 +2942,7 @@ impl PoetApp {
                                 });
                                 ctx.request_repaint();
                             }
-                            if hide_accents {
+                            if !tools.stress {
                                 ctx.output_mut(|output| {
                                     for command in &mut output.commands[command_start..] {
                                         if let egui::OutputCommand::CopyText(text) = command {
@@ -2823,66 +2951,12 @@ impl PoetApp {
                                     }
                                 });
                             }
-                            for row in output.galley.rows.iter().filter(|_| !hide_accents) {
-                                if row.visuals.glyph_vertex_range.is_empty() {
-                                    continue;
-                                }
-                                if !ui
-                                    .clip_rect()
-                                    .intersects(row.rect.translate(output.galley_pos.to_vec2()))
-                                {
-                                    continue;
-                                }
-                                for pair in row.glyphs.windows(2) {
-                                    if pair[1].chr == '\u{301}' && stress::is_vowel(pair[0].chr) {
-                                        let vowel = &pair[0];
-                                        let x = output.galley_pos.x
-                                            + vowel.pos.x
-                                            + vowel.advance_width * 0.55;
-                                        let y = output.galley_pos.y + vowel.pos.y
-                                            - vowel.font_ascent
-                                            + 3.0;
-                                        let color = output.galley.job.sections
-                                            [vowel.section_index as usize]
-                                            .format
-                                            .color;
-                                        ui.painter().line_segment(
-                                            [egui::pos2(x - 1.2, y), egui::pos2(x + 1.8, y - 3.0)],
-                                            Stroke::new(1.4_f32, color),
-                                        );
-                                    }
-                                }
-                            }
-                            if self.editor_tab == EditorTab::Stress && !output.response.changed() {
-                                if let Some(analysis) = &self.stress_analysis {
-                                    stress_hit = paint_stresses(
-                                        ui,
-                                        &output.galley,
-                                        output.galley_pos,
-                                        &output.response,
-                                        analysis,
-                                    );
-                                }
-                            }
+                            overlay.show(ui, &output, &primary, lane);
                             let lines = if self.text == self.stress_text {
                                 self.parsed.clone()
                             } else {
                                 Arc::new(core::parse_lines(&self.text))
                             };
-                            if let Some(range) = output.cursor_range {
-                                let byte =
-                                    core::char_to_byte(&self.text, range.primary.ccursor.index);
-                                if let Some(line) = lines
-                                    .iter()
-                                    .find(|line| line.span.start <= byte && byte <= line.span.end)
-                                {
-                                    if self.meter_line != Some(line.index) {
-                                        self.meter_line = Some(line.index);
-                                        ctx.request_repaint();
-                                    }
-                                }
-                            }
-                            let numbers = core::verse_numbers(&self.text, &lines);
                             // Track the section at the top reading edge, including wrapped lines.
                             // Include the first line's height: the scroll clip can start
                             // above the text padding even when its heading is at the top.
@@ -2901,83 +2975,16 @@ impl PoetApp {
                                 self.visible_section = section;
                                 ctx.request_repaint();
                             }
-                            let mut line = 0;
-                            let mut first_row = true;
-                            for row in &output.galley.rows {
-                                if show_numbers && first_row {
-                                    if let Some(number) = numbers.get(line).copied().flatten() {
-                                        let number = if self.editor_tab == EditorTab::Meter {
-                                            line + 1
-                                        } else {
-                                            number
-                                        };
-                                        let color = if self.editor_tab == EditorTab::Meter
-                                            && self.meter_line == Some(line)
-                                        {
-                                            colors.accent
-                                        } else {
-                                            colors.muted
-                                        };
-                                        let label = ui.painter().layout_no_wrap(
-                                            number.to_string(),
-                                            FontId::proportional(12.0),
-                                            color,
-                                        );
-                                        let pos = output.galley_pos
-                                            + egui::vec2(
-                                                -16.0 - label.size().x,
-                                                baseline::row_y(row) - baseline::ascent(&label),
-                                            );
-                                        ui.painter().galley(pos, label, color);
-                                    }
-                                }
-                                first_row = row.ends_with_newline;
-                                if row.ends_with_newline {
-                                    line += 1;
-                                }
-                            }
-                            if !output.response.changed() {
-                                if let (Some(view), Some(analysis)) =
-                                    (meter_view, &self.meter_analysis)
-                                {
-                                    meter_hit = meter_grid::show(
-                                        ui,
-                                        &output.galley,
-                                        output.galley_pos,
-                                        &self.text,
-                                        analysis,
-                                        &self.meter_overrides,
-                                        view,
-                                    );
-                                    if let Some(mut slot) = caption_slot {
-                                        meter_grid::compact_caption(
-                                            &mut slot,
-                                            ui,
-                                            analysis,
-                                            &self.meter_overrides,
-                                            self.meter_line,
-                                        );
-                                    }
-                                }
-                            }
                             let reveal_caret = std::mem::take(&mut self.focus_mode.reveal_caret);
                             if let Some(cursor) = self.requested_scroll.take() {
-                                let mut rect = output
+                                let rect = output
                                     .galley
                                     .pos_from_ccursor(egui::text::CCursor::new(cursor))
                                     .translate(output.galley_pos.to_vec2());
-                                if inline_meter && !self.meter_symbols {
-                                    // Align::TOP also aligns the left edge. Keep the first columns in view.
-                                    rect.min.x -= ui.clip_rect().width() * 0.5;
-                                }
                                 ui.scroll_to_rect(rect, Some(egui::Align::TOP));
                             } else if reveal_caret {
-                                if let Some(range) = output.cursor_range {
-                                    let rect = output
-                                        .galley
-                                        .pos_from_cursor(&range.primary)
-                                        .translate(output.galley_pos.to_vec2());
-                                    ui.scroll_to_rect(rect.expand(4.0), None);
+                                if let Some(rect) = overlay.caret {
+                                    ui.scroll_to_rect(rect.expand(4.), None);
                                 }
                             }
                             changed = output.response.changed();
@@ -2993,22 +3000,64 @@ impl PoetApp {
                                 }
                             }
                         });
+                        overlay
                     });
-                if let Some(hit) = meter_hit {
-                    self.meter_line = Some(hit.line);
-                    let cursor = core::byte_to_char(&self.text, hit.byte);
-                    if hit.inspect_stress {
-                        // Move the caret before the chooser takes focus, never on its next frame.
-                        focus_poem_cursor(ctx, editor_id, cursor);
-                        self.open_stress_at_byte(ctx, hit.byte, None);
+                let overlay = scroll_output.inner;
+                let delta = pair
+                    .as_ref()
+                    .and_then(|p| p.difference(overlay.secondary, overlay.line?));
+                ctx.data_mut(|d| {
+                    let key = editor_id.with("cover_difference");
+                    if let Some(n) = delta {
+                        d.insert_temp(key, n);
                     } else {
-                        self.requested_cursor = Some(cursor);
+                        d.remove::<isize>(key);
                     }
-                    clicked_position = if syllables && !hit.inspect_stress {
-                        self.requested_cursor
+                });
+                if self.stress_selected.is_none()
+                    && (self.meter_line != overlay.line
+                        || self.secondary_active != overlay.secondary)
+                {
+                    self.meter_line = overlay.line;
+                    self.secondary_active = overlay.secondary;
+                    ctx.request_repaint();
+                }
+                if let Some((secondary, line)) = overlay.count {
+                    self.secondary_active = secondary;
+                    self.meter_line = Some(line);
+                    let lines = if secondary {
+                        &secondary_lines[..]
                     } else {
-                        None
+                        &self.parsed[..]
                     };
+                    if let (Some(line), Some(id)) = (lines.get(line), self.active_editor_id()) {
+                        focus_poem_cursor(
+                            ctx,
+                            id,
+                            core::byte_to_char(self.active_text(), line.span.start),
+                        );
+                    }
+                    if !self.tools.meter {
+                        self.tools.meter = true;
+                        self.schedule_stress();
+                    }
+                    if self.tools.view != storage::MeterView::Columns {
+                        self.tools.view = storage::MeterView::Syllables;
+                    }
+                    self.focus_mode.reveal_caret = true;
+                    self.save_layout();
+                    ctx.request_repaint();
+                } else if let Some(hit) = overlay.hit {
+                    self.secondary_active = hit.secondary;
+                    self.meter_line = Some(hit.line);
+                    if let Some(id) = self.active_editor_id() {
+                        let cursor = core::byte_to_char(self.active_text(), hit.byte);
+                        focus_poem_cursor(ctx, id, cursor);
+                        if hit.inspect_stress {
+                            self.open_stress_at_byte(ctx, hit.byte, Some(hit.cell));
+                        }
+                    }
+                    clicked_position = None;
                     ctx.request_repaint();
                 }
                 self.editor_scroll = scroll_output.state.offset.y;
@@ -3042,6 +3091,8 @@ impl PoetApp {
                             title: previous_title,
                             rhyme_links: self.rhyme_links.clone(),
                             stress_marks: self.stress_marks.clone(),
+                            secondary_guard: None,
+                            secondary: self.secondary.clone(),
                             meter_overrides: self.meter_overrides.clone(),
                         };
                         if cover
@@ -3109,20 +3160,17 @@ impl PoetApp {
                 if copy_with_stress {
                     self.copy_stress(ctx);
                 }
-                if let Some(character) = clicked_position {
+                if let Some((secondary, start, pos)) = overlay.stress {
                     self.last_typing = None;
-                    if self.editor_tab == EditorTab::Stress {
-                        if let Some((start, _vowel, pos)) = stress_hit {
-                            self.stress_origin = None;
-                            self.stress_popup_pos = pos;
-                            self.stress_selected = Some(start);
-                            self.stress_focus = true;
-                        } else {
-                            self.stress_selected = None;
-                        }
-                    } else {
-                        self.select_word(core::char_to_byte(&self.text, character));
-                    }
+                    self.secondary_active = secondary;
+                    self.stress_origin = None;
+                    self.stress_popup_pos = pos;
+                    self.stress_selected = Some(start);
+                    self.stress_focus = true;
+                } else if let Some(character) = clicked_position {
+                    self.last_typing = None;
+                    self.stress_selected = None;
+                    self.select_word(core::char_to_byte(&self.text, character));
                 }
             });
     }
@@ -3181,7 +3229,7 @@ impl eframe::App for PoetApp {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         #[cfg(feature = "smoke")]
         if self.smoke_test {
-            self.smoke_keyboard(input);
+            self.smoke_input(ctx, input);
         }
         if self.lyrics.is_none() {
             self.tab_shortcuts(ctx, input);
@@ -3703,6 +3751,34 @@ fn stress_option(
     response.on_hover_text(format!("Ударение на {}-й слог", vowel + 1))
 }
 
+fn written_accents(ui: &egui::Ui, galley: &egui::Galley, origin: egui::Pos2) {
+    for row in galley.rows.iter() {
+        if row.visuals.glyph_vertex_range.is_empty() {
+            continue;
+        }
+        if !ui
+            .clip_rect()
+            .intersects(row.rect.translate(origin.to_vec2()))
+        {
+            continue;
+        }
+        for pair in row.glyphs.windows(2) {
+            if pair[1].chr == '\u{301}' && stress::is_vowel(pair[0].chr) {
+                let vowel = &pair[0];
+                let x = origin.x + vowel.pos.x + vowel.advance_width * 0.55;
+                let y = origin.y + vowel.pos.y - vowel.font_ascent + 3.0;
+                let color = galley.job.sections[vowel.section_index as usize]
+                    .format
+                    .color;
+                ui.painter().line_segment(
+                    [egui::pos2(x - 1.2, y), egui::pos2(x + 1.8, y - 3.0)],
+                    Stroke::new(1.4_f32, color),
+                );
+            }
+        }
+    }
+}
+
 fn paint_stresses(
     ui: &egui::Ui,
     galley: &egui::Galley,
@@ -3748,22 +3824,39 @@ fn paint_stresses(
                 let rect = glyph.logical_rect().translate(origin.to_vec2());
                 let vowel = token.vowels.binary_search(&(byte - token.span.start)).ok();
                 let x = origin.x + glyph.pos.x + glyph.advance_width * 0.5;
-                if vowel.is_some()
-                    && vowel == token.selected
-                    && !token.word.contains('\u{301}')
-                    && !matches!(glyph.chr, 'ё' | 'Ё')
-                {
-                    let y = origin.y + row.rect.top();
+                let unresolved = matches!(
+                    token.source,
+                    stress::Source::Unknown | stress::Source::Ambiguous
+                );
+                let marked = vowel.is_some() && vowel == token.selected;
+                let y = origin.y + row.rect.top() + 5.;
+                if unresolved && vowel == Some(token.vowels.len() / 2) {
+                    ui.painter().text(
+                        egui::pos2(x, y),
+                        egui::Align2::CENTER_CENTER,
+                        "?",
+                        FontId::proportional(12.),
+                        colors.unresolved,
+                    );
+                } else if marked && !token.word.contains('\u{301}') {
                     let color = if token.source == stress::Source::Manual {
                         manual
                     } else {
                         colors.accent
                     };
                     ui.painter().line_segment(
-                        [egui::pos2(x - 1.0, y + 6.0), egui::pos2(x + 2.0, y + 2.0)],
-                        Stroke::new(1.5_f32, color),
+                        [egui::pos2(x - 1.2, y + 2.), egui::pos2(x + 1.8, y - 2.)],
+                        Stroke::new(1.7_f32, color),
                     );
                 }
+                // Keep text, punctuation and the rhyme ending available to the editor.
+                let marker = marked
+                    || (unresolved && vowel == Some(token.vowels.len() / 2))
+                    || (token.source == stress::Source::Manual && token.selected.is_none());
+                let target = egui::Rect::from_center_size(
+                    egui::pos2(x, y),
+                    egui::vec2(glyph.advance_width.max(22.), 14.),
+                );
                 let y = origin.y + row.rect.bottom() - 3.0;
                 if token.source == stress::Source::Manual && token.selected.is_none() {
                     ui.painter().line_segment(
@@ -3771,18 +3864,11 @@ fn paint_stresses(
                         Stroke::new(1.0_f32, manual),
                     );
                 }
-                if pointer.is_some_and(|pos| rect.contains(pos)) {
+                if marker && pointer.is_some_and(|pos| target.contains(pos)) {
                     hit = Some((
                         token.span.start,
-                        if matches!(
-                            token.source,
-                            stress::Source::Unknown | stress::Source::Ambiguous
-                        ) {
-                            None
-                        } else {
-                            vowel
-                        },
-                        rect.left_bottom() + egui::vec2(-40.0, 10.0),
+                        if unresolved { None } else { vowel },
+                        egui::pos2(x, y - row.rect.height() + 3.),
                     ));
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     response
@@ -4025,70 +4111,16 @@ fn configure_style(ctx: &egui::Context) {
     fonts::Settings::new(ctx, Default::default());
 }
 
-// Split existing text formats so unresolved words are marked even at line endings.
-// Token/section ranges stay in original UTF-8 coordinates and are traversed in order.
-fn highlight_unresolved(
-    job: &mut egui::text::LayoutJob,
-    analysis: &stress::Analysis,
-    colors: &Palette,
-) {
-    let unresolved: Vec<_> = analysis
-        .tokens
-        .iter()
-        .filter(|token| {
-            stress::needs_mark(&token.word)
-                && matches!(
-                    token.source,
-                    stress::Source::Unknown | stress::Source::Ambiguous
-                )
-        })
-        .collect();
-    let mut index = 0;
-    for section in std::mem::take(&mut job.sections) {
-        let mut at = section.byte_range.start;
-        while at < section.byte_range.end {
-            while unresolved
-                .get(index)
-                .is_some_and(|token| token.span.end <= at)
-            {
-                index += 1;
-            }
-            let token = unresolved
-                .get(index)
-                .filter(|token| token.span.start < section.byte_range.end);
-            let (end, marked) = match token {
-                Some(token) if at < token.span.start => (token.span.start, false),
-                Some(token) => (token.span.end.min(section.byte_range.end), true),
-                None => (section.byte_range.end, false),
-            };
-            let mut fragment = section.clone();
-            fragment.byte_range = at..end;
-            if marked {
-                fragment.format.color = colors.unresolved;
-                fragment.format.background = colors.unresolved_fill;
-                fragment.format.underline = Stroke::new(1.0_f32, colors.unresolved_line);
-            }
-            job.sections.push(fragment);
-            at = end;
-        }
-    }
-}
-
 #[cfg(test)]
 fn layout_poem(
     text: &str,
     selected: Option<&Range<usize>>,
-    inline_meter: bool,
+    _inline_meter: bool,
 ) -> egui::text::LayoutJob {
-    let tab = if inline_meter {
-        EditorTab::Meter
-    } else {
-        EditorTab::Format
-    };
     layout_parsed(
         text,
         selected,
-        tab,
+        None,
         None,
         &core::parse_lines(text),
         &theme::DARK,
@@ -4098,11 +4130,14 @@ fn layout_poem(
 fn layout_parsed(
     text: &str,
     selected: Option<&Range<usize>>,
-    tab: EditorTab,
+    active_line: Option<usize>,
     hovered: Option<usize>,
     lines: &[core::LineInfo],
     colors: &Palette,
 ) -> egui::text::LayoutJob {
+    let active = active_line
+        .and_then(|i| lines.get(i))
+        .and_then(|l| l.last_word.as_ref());
     let mut highlights = Vec::new();
     for line in lines {
         if line.section.is_some() {
@@ -4112,9 +4147,9 @@ fn layout_parsed(
         }
     }
     let normal = TextFormat {
-        font_id: FontId::proportional(21.0),
+        font_id: verse_font(),
         color: colors.ink,
-        line_height: Some(32.0),
+        valign: egui::Align::Center,
         ..Default::default()
     };
     let mut job = egui::text::LayoutJob::default();
@@ -4127,11 +4162,10 @@ fn layout_parsed(
         let mut format = normal.clone();
         if header {
             format.color = colors.section;
-            format.font_id = FontId::proportional(17.0);
         } else {
             verse_style::ending(
                 &mut format,
-                tab,
+                active == Some(&span),
                 selected == Some(&span),
                 hovered == Some(span.start),
                 colors,
@@ -4141,26 +4175,6 @@ fn layout_parsed(
         at = span.end;
     }
     job.append(&text[at..], 0.0, normal);
-    if tab == EditorTab::Meter {
-        let mut i = 0;
-        for part in std::mem::take(&mut job.sections) {
-            let mut start = part.byte_range.start;
-            while start < part.byte_range.end {
-                while i + 1 < lines.len() && lines[i + 1].span.start <= start {
-                    i += 1;
-                }
-                let end = part.byte_range.end.min(lines[i].span.end + 1);
-                let mut piece = part.clone();
-                piece.byte_range = start..end;
-                if lines[i].syllables > 0 {
-                    piece.format.line_height = Some(meter_grid::VERSE_HEIGHT);
-                    piece.format.underline = Stroke::NONE;
-                }
-                job.sections.push(piece);
-                start = end;
-            }
-        }
-    }
     job
 }
 
@@ -4462,41 +4476,36 @@ mod navigation_tests {
             }
         }
     }
-
     #[test]
-    fn unresolved_highlights_preserve_unicode_and_cover_line_endings() {
+    fn stress_overlay_keeps_source_colors_and_word_boundaries() {
         let text = "[Куплет]\nЗамок и Фыжобряк\nЁлочка дом\n";
         let analysis = stress::analyze(text, &[], None);
-        let mut job = layout_poem(text, None, false);
-        highlight_unresolved(&mut job, &analysis, &theme::DARK);
+        let job = layout_poem(text, None, false);
         assert_eq!(job.text, text);
         let rebuilt: String = job
             .sections
             .iter()
-            .map(|section| &text[section.byte_range.clone()])
+            .map(|s| &text[s.byte_range.clone()])
             .collect();
         assert_eq!(rebuilt, text);
         for word in ["Замок", "Фыжобряк"] {
             let start = text.find(word).unwrap();
+            assert!(analysis
+                .tokens
+                .iter()
+                .any(|t| t.span.start == start && t.source == stress::Source::Unknown));
             assert!(job
                 .sections
                 .iter()
-                .any(|section| section.byte_range.contains(&start)
-                    && section.format.background == Color32::from_rgb(61, 38, 43)));
-        }
-        for word in ["Ёлочка", "дом", "и"] {
-            let start = text.find(word).unwrap();
-            assert!(!job
-                .sections
-                .iter()
-                .any(|section| section.byte_range.contains(&start)
-                    && section.format.background == Color32::from_rgb(61, 38, 43)));
+                .any(|s| s.byte_range.contains(&start)
+                    && s.format.background == Color32::TRANSPARENT));
         }
     }
 
     #[test]
     fn stress_hit_test_matches_wrapped_cyrillic_vowel_coordinates() {
         let ctx = egui::Context::default();
+        configure_style(&ctx);
         let original = "[Куплет]\n— Эта длинная строка переносится: за́мок и «замок».";
         let mut text = original.to_owned();
         let analysis = stress::analyze(&text, &[], None);
@@ -4533,7 +4542,7 @@ mod navigation_tests {
                             .galley
                             .pos_from_ccursor(egui::text::CCursor::new(character))
                             .translate(output.galley_pos.to_vec2());
-                        target = cursor.center() + egui::vec2(3.0, 0.0);
+                        target = cursor.left_top() + egui::vec2(3.0, 5.0);
                         hit = paint_stresses(
                             ui,
                             &output.galley,

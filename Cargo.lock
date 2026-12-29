@@ -2745,7 +2745,7 @@ dependencies = [
 
 [[package]]
 name = "poetrhymer"
-version = "0.3.21"
+version = "0.3.22"
 dependencies = [
  "ab_glyph",
  "ed25519-dalek",
@@ -2755,6 +2755,7 @@ dependencies = [
  "hex",
  "hyphenation",
  "image",
+ "quick-xml 0.41.0",
  "regex",
  "reqwest",
  "rfd",

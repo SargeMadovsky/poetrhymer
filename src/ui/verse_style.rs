@@ -3,25 +3,20 @@ use super::*;
 
 pub(super) fn ending(
     format: &mut TextFormat,
-    tab: EditorTab,
+    current_line: bool,
     selected: bool,
     hovered: bool,
     colors: &Palette,
 ) {
-    let active = selected || (hovered && tab != EditorTab::Stress);
+    let active = selected || hovered;
     if active {
         format.color = colors.accent;
     }
     if selected {
         format.background = colors.rhyme_fill;
     }
-    if tab == EditorTab::Format {
-        let color = if active {
-            colors.accent
-        } else {
-            colors.rhyme_line
-        };
-        format.underline = Stroke::new(1.0_f32, color);
+    if current_line || active {
+        format.underline = Stroke::new(1.0_f32, if active { colors.accent } else { colors.muted });
     }
 }
 
@@ -62,21 +57,17 @@ mod tests {
                 .unwrap()
                 .format
         };
-        let normal = style(EditorTab::Format, None, None);
-        assert_eq!(normal.color, crate::ui::theme::DARK.ink);
-        assert_ne!(normal.underline, Stroke::NONE);
-        assert_ne!(normal.underline.color, crate::ui::theme::DARK.accent);
-        let hover = style(EditorTab::Format, None, Some(word.start));
-        assert_eq!(hover.color, crate::ui::theme::DARK.accent);
+        let normal = style(None, None, None);
+        assert_eq!(normal.color, theme::DARK.ink);
+        assert_eq!(normal.underline, Stroke::NONE);
+        let current = style(Some(0), None, None);
+        assert_eq!(current.underline.color, theme::DARK.muted);
+        let hover = style(None, None, Some(word.start));
+        assert_eq!(hover.color, theme::DARK.accent);
         assert_eq!(hover.background, Color32::TRANSPARENT);
-        let active = style(EditorTab::Format, Some(word), None);
-        assert_eq!(active.color, crate::ui::theme::DARK.accent);
-        assert_ne!(active.background, Color32::TRANSPARENT);
-        let stress = style(EditorTab::Stress, None, Some(word.start));
-        assert_eq!(stress.color, crate::ui::theme::DARK.ink);
-        assert_eq!(stress.underline, Stroke::NONE);
-        let meter = style(EditorTab::Meter, None, None);
-        assert_eq!(meter.underline, Stroke::NONE);
+        let selected = style(None, Some(word), None);
+        assert_eq!(selected.color, theme::DARK.accent);
+        assert_ne!(selected.background, Color32::TRANSPARENT);
     }
 
     #[test]
@@ -88,8 +79,7 @@ mod tests {
         configure_style(&ctx);
         let _ = ctx.run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let mut job =
-                    layout_parsed(text, None, EditorTab::Format, None, &lines, &theme::DARK);
+                let mut job = layout_parsed(text, None, None, None, &lines, &theme::DARK);
                 job.wrap.max_width = 174.0;
                 compact_written_accents(&mut job);
                 let galley = hanging::layout(ui, job);

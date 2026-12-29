@@ -2,9 +2,7 @@
 use super::*;
 
 const HELP_TITLE: &str = "Справка по ударениям";
-const HELP_TEXT: &str = "Коралловый фон отмечает слова, где нужно выбрать ударение.\n\n\
-    Нажмите на слово или поставьте в него курсор и нажмите Ctrl+Enter. Выберите гласную стрелками ← → и нажмите Enter. Esc закрывает окно без изменений.\n\n\
-    Янтарный знак показывает словарное ударение, бирюзовый — ваш выбор.";
+const HELP_TEXT: &str = "Знак вопроса над словом означает, что ударение нужно уточнить. Янтарный штрих показывает словарное ударение, бирюзовый — ваш выбор.\n\nНажмите знак над словом или поставьте курсор в слово и нажмите Ctrl+Enter. Выберите гласную стрелками и нажмите Enter. Esc закрывает окно без изменений.\n\nCtrl+C копирует текст с ударениями, пока подсказки включены.";
 
 fn counts(analysis: &stress::Analysis) -> Option<String> {
     let mut ambiguous = 0;
@@ -39,11 +37,13 @@ impl PoetApp {
         // Keep the text at its previous height during re-analysis. A resolved poem
         // has no summary row, including between successive keystrokes.
         let id = ui.make_persistent_id(("stress_summary_height", &self.document_id));
-        if let Some(analysis) = self.stress_analysis.as_deref() {
+        if let Some(analysis) = self.active_stress() {
             let height = counts(analysis).map_or(0.0, |text| {
-                ui.label(RichText::new(text).small().color(colors.accent))
-                    .rect
-                    .height()
+                ui.add(
+                    egui::Label::new(RichText::new(text).small().color(colors.accent)).truncate(),
+                )
+                .rect
+                .height()
             });
             ui.data_mut(|data| data.insert_temp(id, height));
         } else if let Some(height) = ui
@@ -57,7 +57,7 @@ impl PoetApp {
     pub(super) fn stress_help(&self, ui: &mut egui::Ui) {
         let colors = palette(ui);
         let popup = egui::Id::new("stress_help_popup");
-        if self.editor_tab != EditorTab::Stress {
+        if !self.tools.stress {
             if ui.memory(|m| m.is_popup_open(popup)) {
                 ui.memory_mut(|m| m.close_popup());
             }
@@ -92,7 +92,10 @@ impl PoetApp {
                 popup,
                 &response,
                 egui::PopupCloseBehavior::CloseOnClickOutside,
-                help_contents,
+                |ui| {
+                    self.stress_summary(ui);
+                    help_contents(ui);
+                },
             );
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 response.request_focus();
@@ -149,7 +152,7 @@ mod tests {
         ctx.enable_accesskit();
         let mut app = PoetApp::new(&ctx, None);
         app.replace_document("Фыжобряк".into(), None);
-        app.switch_tab(EditorTab::Stress);
+        app.tools.stress = true;
         assert!(app.status.is_empty());
         let frame = |app: &PoetApp, key: Option<Key>| {
             let input = egui::RawInput {
@@ -190,7 +193,7 @@ mod tests {
         assert!(!ctx.memory(|m| m.any_popup_open()));
         frame(&app, Some(Key::Enter));
         assert!(ctx.memory(|m| m.any_popup_open()));
-        app.switch_tab(EditorTab::Format);
+        app.tools.stress = false;
         frame(&app, None);
         assert!(!ctx.memory(|m| m.any_popup_open()));
     }

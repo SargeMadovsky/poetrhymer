@@ -164,11 +164,6 @@ impl PoetApp {
             if ui.button("Подключить словарь").clicked() {
                 self.open_dictionary();
             }
-        } else if self.editor_tab == EditorTab::Stress {
-            ui.label(RichText::new("Для рифмы нажмите Ctrl+R в нужной строке. Щелчок по слову здесь открывает выбор ударения.").color(colors.muted));
-            if ui.button("Открыть форматирование").clicked() {
-                self.switch_tab(EditorTab::Format);
-            }
         } else {
             ui.label(
                 RichText::new("Нажмите на последнее слово строки или поставьте курсор в строку и нажмите Ctrl+R.")
@@ -616,7 +611,7 @@ impl PoetApp {
                             .show(ui, |ui| {
                                 ui.label(
                                     RichText::new(&preview)
-                                        .font(fonts::verse_detail(17.0))
+                                        .font(verse_font())
                                         .color(colors.accent),
                                 );
                             });

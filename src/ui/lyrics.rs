@@ -1,9 +1,11 @@
 use super::*;
-use reqwest::blocking::Client;
+mod provider;
+
+use provider::{artist_title, Answer, Catalog, Reply, Request, Source};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Track {
     id: u64,
@@ -11,8 +13,6 @@ struct Track {
     track_name: String,
     album_name: Option<String>,
     duration: Option<f64>,
-    plain_lyrics: Option<String>,
-    instrumental: bool,
 }
 
 impl Track {
@@ -44,7 +44,7 @@ impl Track {
 
 struct Version {
     track: Track,
-    text: String,
+    text: Option<LoadedText>,
     releases: Vec<String>,
 }
 
@@ -88,19 +88,10 @@ fn text_key(value: &str) -> String {
 fn group_tracks(rows: Vec<Track>) -> Vec<Song> {
     let mut songs: Vec<Song> = Vec::new();
     let mut by_name = HashMap::new();
-    let mut by_text = HashMap::<(usize, String), usize>::new();
     let mut ids = HashSet::new();
-    for mut track in rows {
-        let Some(raw) = track.plain_lyrics.take() else {
+    for track in rows {
+        if !ids.insert(track.id) {
             continue;
-        };
-        if track.instrumental || raw.trim().is_empty() || !ids.insert(track.id) {
-            continue;
-        }
-        let text = raw.replace("\r\n", "\n").replace('\r', "\n");
-        let mut key = text_key(&text);
-        if key.is_empty() {
-            key = text.trim().to_owned();
         }
         let name = (name_key(&track.artist_name), name_key(&track.track_name));
         let index = *by_name.entry(name).or_insert_with(|| {
@@ -108,113 +99,243 @@ fn group_tracks(rows: Vec<Track>) -> Vec<Song> {
             songs.len() - 1
         });
         let versions = &mut songs[index].versions;
-        let release = track.release();
-        let version = *by_text.entry((index, key)).or_insert(versions.len());
-        if let Some(existing) = versions.get_mut(version) {
-            if !existing.releases.contains(&release) {
-                existing.releases.push(release);
-            }
-        } else {
-            versions.push(Version {
-                track,
-                text,
-                releases: vec![release],
-            });
-        }
+        versions.push(Version {
+            releases: vec![track.release()],
+            track,
+            text: None,
+        });
     }
     songs
 }
 
-type Answer = Result<Vec<Song>, &'static str>;
-
-fn request(
-    client: &Client,
-    url: &str,
-    query: &[(&str, &str)],
-) -> Result<reqwest::blocking::Response, &'static str> {
-    let response = client
-        .get(url)
-        .query(query)
-        .send()
-        .map_err(|_| "Нет ответа от LRCLIB. Проверьте подключение к интернету.")?;
-    match response.status().as_u16() {
-        200 => Ok(response),
-        404 => Err("Запись не найдена. Выберите другую версию."),
-        429 | 503 => Err("LRCLIB перегружен. Повторите запрос позже."),
-        _ => Err("LRCLIB недоступен. Попробуйте позже."),
+impl Version {
+    fn add_release(&mut self, release: String) {
+        if !self.releases.contains(&release) {
+            self.releases.push(release);
+        }
     }
 }
 
-fn client() -> Result<Client, &'static str> {
-    Client::builder()
-        .user_agent(concat!("PoetRhymer/", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|_| "Не удалось подключиться к LRCLIB.")
+struct LoadedText {
+    id: u64,
+    source: Source,
+    body: String,
 }
 
-fn search(query: &str) -> Answer {
-    // The full search includes plainLyrics, so comparing versions costs one request.
-    let rows = request(&client()?, "https://lrclib.net/api/search", &[("q", query)])?
-        .json()
-        .map_err(|_| "Не удалось прочитать результаты LRCLIB.")?;
-    Ok(group_tracks(rows))
+impl Song {
+    // v2 has no text fingerprints. Merge equivalent versions only after opening them.
+    fn loaded(&mut self, index: usize, text: LoadedText) -> usize {
+        let key = text_key(&text.body);
+        let matching = self.versions.iter().position(|v| {
+            v.text.as_ref().is_some_and(|other| {
+                other.source == text.source
+                    && if key.is_empty() {
+                        other.body.trim() == text.body.trim()
+                    } else {
+                        text_key(&other.body) == key
+                    }
+            })
+        });
+        if let Some(other) = matching {
+            let removed = self.versions.remove(index);
+            let keep = if other > index { other - 1 } else { other };
+            for release in removed.releases {
+                self.versions[keep].add_release(release);
+            }
+            return keep;
+        }
+        self.versions[index].text = Some(text);
+        index
+    }
+}
+
+struct Pending {
+    source: Source,
+    request: Request,
+    receiver: mpsc::Receiver<Answer>,
 }
 
 #[derive(Default)]
 pub(super) struct Search {
     query: String,
     focused: bool,
+    mode: Option<Source>,
+    catalog: Catalog,
+    results_source: Source,
     results: Option<Vec<Song>>,
     selected: Option<(usize, usize)>,
-    error: Option<&'static str>,
-    pending: Option<mpsc::Receiver<Answer>>,
+    error: Option<String>,
+    fallback: Option<String>,
+    pending: Option<Pending>,
 }
 
 impl Search {
+    const MODE_KEY: &'static str = "lyrics_source";
+
+    pub(super) fn new(ctx: &egui::Context) -> Self {
+        Self {
+            mode: ctx.data(|d| d.get_temp(egui::Id::new(Self::MODE_KEY))),
+            ..Self::default()
+        }
+    }
+
     fn selected_version(&self) -> Option<&Version> {
         let (song, version) = self.selected?;
         self.results.as_ref()?.get(song)?.versions.get(version)
     }
 
-    fn start(&mut self, ctx: &egui::Context, work: impl FnOnce() -> Answer + Send + 'static) {
-        let (tx, rx) = mpsc::channel();
-        self.pending = Some(rx);
-        self.error = None;
+    fn start(&mut self, ctx: &egui::Context, source: Source, request: Request) {
+        let (tx, receiver) = mpsc::channel();
+        let catalog = self.catalog.clone();
         let ctx = ctx.clone();
+        let job = request.clone();
+        self.pending = Some(Pending {
+            source,
+            request,
+            receiver,
+        });
         std::thread::spawn(move || {
-            if tx.send(work()).is_ok() {
+            if tx.send(catalog.fetch(source, &job)).is_ok() {
                 ctx.request_repaint();
             }
         });
     }
 
-    fn poll(&mut self) {
-        let Some(rx) = &self.pending else { return };
-        match rx.try_recv() {
-            Err(mpsc::TryRecvError::Empty) => return,
-            Err(_) => self.error = Some("Запрос прерван."),
-            Ok(Err(message)) => self.error = Some(message),
-            Ok(Ok(rows)) => self.results = Some(rows),
+    fn search(&mut self, ctx: &egui::Context) {
+        self.clear_results();
+        if self.mode == Some(Source::Lrcmux) && artist_title(&self.query).is_none() {
+            self.error = Some("Lrcmux нужен запрос вида «Исполнитель — Название».".into());
+            return;
+        }
+        self.start(
+            ctx,
+            self.mode.unwrap_or_default(),
+            Request::Search(self.query.trim().to_owned()),
+        );
+    }
+
+    fn change_source(&mut self, ctx: &egui::Context, mode: Option<Source>) {
+        if mode == Some(Source::Lrcmux) {
+            if let Some(version) = self.selected_version() {
+                self.query = version.track.title();
+            }
+        }
+        self.mode = mode;
+        let id = egui::Id::new(Self::MODE_KEY);
+        ctx.data_mut(|d| match mode {
+            Some(source) => d.insert_temp(id, source),
+            None => d.remove::<Source>(id),
+        });
+        if self.results.is_some() || self.pending.is_some() || self.error.is_some() {
+            self.search(ctx);
+        }
+        self.focused = false;
+    }
+
+    fn select(&mut self, ctx: &egui::Context, selection: (usize, usize)) {
+        if self.selected == Some(selection) && self.pending.is_some() {
+            return;
         }
         self.pending = None;
+        self.error = None;
+        self.fallback = None;
+        self.selected = Some(selection);
+        if let Some(v) = self.selected_version().filter(|v| v.text.is_none()) {
+            self.start(ctx, self.results_source, Request::Lyrics(v.track.clone()));
+        }
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        let Some(pending) = &self.pending else { return };
+        let answer = match pending.receiver.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(_) => Err("Запрос прерван.".into()),
+            Ok(answer) => answer,
+        };
+        let Pending {
+            source, request, ..
+        } = self.pending.take().unwrap();
+        // Free-text searches can only visit Lrcmux if the user supplied both
+        // fields. Once a row is selected we always know its artist and title.
+        let mut next = if self.mode.is_none() {
+            source.next()
+        } else {
+            None
+        };
+        if next == Some(Source::Lrcmux)
+            && matches!(&request, Request::Search(q) if artist_title(q).is_none())
+        {
+            next = Source::Lrcmux.next();
+        }
+        let reason = match answer {
+            Ok(Reply::Matches(rows)) if next.is_some() && rows.is_empty() => {
+                "Не найдено подходящих записей.".into()
+            }
+            Ok(Reply::Matches(rows)) => {
+                self.results_source = source;
+                self.results = Some(group_tracks(rows));
+                return;
+            }
+            Ok(Reply::Direct(track, body)) => {
+                let id = track.id;
+                let mut songs = group_tracks(vec![track]);
+                songs[0].loaded(0, LoadedText { id, source, body });
+                self.results_source = source;
+                self.results = Some(songs);
+                self.selected = Some((0, 0));
+                return;
+            }
+            Ok(Reply::Text(id, body)) => {
+                if let (Some(songs), Some((i, j))) = (&mut self.results, self.selected) {
+                    let selected = songs[i].loaded(j, LoadedText { id, source, body });
+                    self.selected = Some((i, selected));
+                }
+                return;
+            }
+            Err(message) => message,
+        };
+        if let Some(next) = next {
+            self.fallback = Some(format!("{}: {reason}", source.name()));
+            let fallback = match request {
+                Request::Lyrics(track) => Request::Match(track),
+                other => other,
+            };
+            self.start(ctx, next, fallback);
+        } else {
+            self.error = Some(format!("{}: {reason}", source.name()));
+        }
     }
 
     fn clear_results(&mut self) {
         self.results = None;
         self.selected = None;
-
         self.error = None;
+        self.fallback = None;
         self.pending = None;
     }
 
     fn controls(&mut self, ui: &mut egui::Ui) {
-        let colors = palette(ui);
+        let mut mode = self.mode;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Источник");
+            ui.selectable_value(&mut mode, None, "Авто")
+                .on_hover_text("Если песня или текст не найдены, пробуем следующий источник.");
+            for source in Source::ORDER {
+                ui.selectable_value(&mut mode, Some(source), source.name());
+            }
+        });
+        if self.mode != mode {
+            self.change_source(ui.ctx(), mode);
+        }
         ui.horizontal(|ui| {
             let field = ui.add(
                 egui::TextEdit::singleline(&mut self.query)
                     .desired_width((ui.available_width() - 100.).max(80.))
-                    .hint_text("Исполнитель или название песни"),
+                    .hint_text(if self.mode == Some(Source::Lrcmux) {
+                        "Исполнитель — Название"
+                    } else {
+                        "Исполнитель или название песни"
+                    }),
             );
             if !self.focused {
                 field.request_focus();
@@ -227,25 +348,46 @@ impl Search {
             let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if ui.add_enabled(ready, egui::Button::new("Найти")).clicked() || (ready && enter)
             {
-                let query = self.query.trim().to_owned();
-                self.clear_results();
-                self.start(ui.ctx(), move || search(&query));
+                self.search(ui.ctx());
             }
         });
-        ui.weak("В LRCLIB отправляется только поисковый запрос. Текст редактора остаётся на компьютере.");
-
-        if let Some(error) = self.error {
-            ui.colored_label(colors.error, error);
+        ui.weak(match self.mode {
+            None => "LRCLIB → NetEase → Lrcmux → Akkords.pro. Текст редактора не отправляется.",
+            Some(Source::Lrcmux) => "Введите «Исполнитель — Название». Lrcmux сразу загрузит текст. Текст редактора не отправляется.",
+            Some(_) => "Отправляются только запрос и данные выбранной песни. Текст редактора остаётся на компьютере.",
+        });
+        if let Some(rows) = &self.results {
+            let prefix = if self.mode.is_none() && self.results_source != Source::Lrclib {
+                "Резервный источник — "
+            } else {
+                ""
+            };
+            let source = format!("{prefix}{}", self.results_source.name());
+            ui.weak(format!("{source} · Найдено песен: {}", rows.len()));
+        } else {
+            self.status(ui);
+            if let Some(error) = &self.error {
+                ui.colored_label(palette(ui).error, error);
+            }
         }
-        if self.pending.is_some() {
+    }
+
+    fn status(&self, ui: &mut egui::Ui) {
+        if let Some(message) = &self.fallback {
+            ui.weak(message);
+        }
+        if let Some(pending) = &self.pending {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label("Загрузка…");
+                ui.label(pending.source.name());
             });
         }
     }
 
     fn list(&mut self, ui: &mut egui::Ui) {
+        let mut clicked = None;
+        let show_release = self.results_source != Source::Akkords;
         let Some(songs) = &mut self.results else {
             return;
         };
@@ -258,12 +400,12 @@ impl Search {
             ui.spacing_mut().item_spacing.y = 0.;
             let total = ui.available_width() - 12.;
             let width = total - if buttons { 104. } else { 0. };
-            let compact = width < 610.;
+            let compact = width < if show_release { 610. } else { 440. };
             let (head, _) = ui.allocate_exact_size(egui::vec2(width, 34.), egui::Sense::hover());
-            paint_row(ui, head, compact, None, false);
+            paint_row(ui, head, compact, show_release, None, false);
             egui::ScrollArea::vertical()
                 .drag_to_scroll(false)
-                .id_salt(("songs", &self.query))
+                .id_salt(("songs", self.results_source, &self.query))
                 .show(ui, |ui| {
                     for (i, song) in songs.iter_mut().enumerate() {
                         let count = song.versions.len();
@@ -281,14 +423,14 @@ impl Search {
                             rect.max.x = rect.min.x + width;
                             let response = ui.interact(
                                 rect,
-                                ui.id().with(("version", track.id)),
+                                ui.id().with(("version", self.results_source, track.id)),
                                 egui::Sense::click(),
                             );
                             response.widget_info(|| {
                                 egui::WidgetInfo::labeled(
                                     egui::WidgetType::Button,
                                     true,
-                                    format!("{}, {}", track.title(), track.release()),
+                                    if show_release { format!("{}, {}", track.title(), track.release()) } else { track.title() },
                                 )
                             });
                             if response.gained_focus()
@@ -297,7 +439,7 @@ impl Search {
                                 response.scroll_to_me(None);
                             }
                             if response.clicked() {
-                                self.selected = Some((i, j));
+                                clicked = Some((i, j));
                             }
                             let chosen = self.selected == Some((i, j));
                             let active = chosen || response.hovered() || response.has_focus();
@@ -308,7 +450,7 @@ impl Search {
                                     (i + 1).to_string()
                                 };
                                 let clipped =
-                                    paint_row(ui, rect, compact, Some((&number, track)), active);
+                                    paint_row(ui, rect, compact, show_release, Some((&number, track)), active);
                                 if chosen || song.expanded {
                                     let c = palette(ui);
                                     ui.painter().vline(
@@ -319,7 +461,9 @@ impl Search {
                                 }
                                 let response =
                                     response.on_hover_cursor(egui::CursorIcon::PointingHand);
-                                if clipped || version.releases.len() > 1 {
+                                if clipped && !show_release {
+                                    response.on_hover_text(track.title());
+                                } else if clipped || version.releases.len() > 1 {
                                     response.on_hover_text(format!(
                                         "{}\n{}",
                                         track.title(),
@@ -339,7 +483,7 @@ impl Search {
                                 };
                                 if ui
                                     .put(button, egui::Button::new(caption))
-                                    .on_hover_text("Показаны только разные тексты песни")
+                                    .on_hover_text("Откройте записи для сравнения. Одинаковые тексты объединятся.")
                                     .clicked()
                                 {
                                     song.expanded = !song.expanded;
@@ -351,9 +495,12 @@ impl Search {
                     }
                 });
         });
+        if let Some(selection) = clicked {
+            self.select(ui.ctx(), selection);
+        }
     }
 
-    fn preview_panel(&self, ui: &mut egui::Ui, replace: bool) -> bool {
+    fn preview_panel(&mut self, ui: &mut egui::Ui, replace: bool) -> bool {
         let colors = palette(ui);
         let Some(version) = self.selected_version() else {
             ui.heading("Текст песни");
@@ -378,7 +525,7 @@ impl Search {
             None => track.artist_name.clone(),
         };
         ui.add(egui::Label::new(RichText::new(detail).color(colors.muted)).truncate());
-        if version.releases.len() > 1 {
+        if version.releases.len() > 1 && version.text.is_some() {
             ui.menu_button(
                 format!("Одинаковый текст · {} записей", version.releases.len()),
                 |ui| {
@@ -388,7 +535,48 @@ impl Search {
                 },
             );
         }
-        let text = &version.text;
+        let Some(text) = &version.text else {
+            self.status(ui);
+            if let Some(error) = &self.error {
+                ui.colored_label(colors.error, error);
+                let other = self.results_source.next().unwrap_or_default();
+                let query = if other == Source::Lrcmux {
+                    track.title()
+                } else {
+                    track.track_name.clone()
+                };
+                if ui
+                    .button(format!("Найти в {}", other.name()))
+                    .on_hover_text(format!("Искать «{query}»"))
+                    .clicked()
+                {
+                    self.query = query;
+                    self.change_source(ui.ctx(), Some(other));
+                } else if ui.button("Повторить").clicked() {
+                    self.select(ui.ctx(), self.selected.unwrap());
+                }
+            }
+            return false;
+        };
+        if text.source != self.results_source {
+            ui.weak(format!(
+                "Текст из {}. Проверьте версию перед импортом.",
+                text.source.name()
+            ));
+        } else {
+            ui.weak(format!("Текст из {}", text.source.name()));
+        }
+        if text.source == Source::Akkords {
+            ui.hyperlink_to(
+                "Открыть источник",
+                format!("https://akkords.pro/?p={}", text.id),
+            );
+        } else if text.source == Source::NetEase {
+            ui.hyperlink_to(
+                "Открыть источник",
+                format!("https://music.163.com/song?id={}", text.id),
+            );
+        }
         let import = ui
             .button(if replace {
                 "Заменить оригинал"
@@ -401,10 +589,16 @@ impl Search {
         }
         ui.separator();
         egui::ScrollArea::vertical()
-            .id_salt(("lyrics_preview", track.id))
+            .id_salt((
+                "lyrics_preview",
+                text.source,
+                text.id,
+                &track.artist_name,
+                &track.track_name,
+            ))
             .show(ui, |ui| {
                 ui.add(
-                    egui::Label::new(RichText::new(text).size(16.))
+                    egui::Label::new(RichText::new(&text.body).size(16.))
                         .wrap()
                         .selectable(true),
                 );
@@ -442,6 +636,7 @@ fn paint_row(
     ui: &egui::Ui,
     rect: egui::Rect,
     compact: bool,
+    show_release: bool,
     row: Option<(&str, &Track)>,
     active: bool,
 ) -> bool {
@@ -449,9 +644,13 @@ fn paint_row(
     let c = palette(ui);
     let y = rect.center().y;
     let left = rect.left() + 40.;
-    let end = rect.right() - 82.;
-    let artist = left + (end - left) * 0.34;
-    let album = left + (end - left) * 0.60;
+    let end = rect.right() - if show_release { 82. } else { 32. };
+    let artist = left + (end - left) * if show_release { 0.34 } else { 0.52 };
+    let album = if show_release {
+        left + (end - left) * 0.60
+    } else {
+        end
+    };
     let right = rect.right() - 32.;
     if active || row.is_none() {
         p.rect_filled(rect, 5., if active { c.hover } else { c.surface });
@@ -496,9 +695,13 @@ fn paint_row(
         );
         if !compact {
             cell("Исполнитель", artist, album, y, 14., c.muted);
-            cell("Альбом", album, end, y, 14., c.muted);
+            if show_release {
+                cell("Альбом", album, end, y, 14., c.muted);
+            }
         }
-        aligned(right, "Время", 14., c.muted);
+        if show_release {
+            aligned(right, "Время", 14., c.muted);
+        }
         return false;
     };
     aligned(
@@ -520,10 +723,13 @@ fn paint_row(
     } else {
         cell(&track.track_name, left, artist, y, 17., title_color);
         cell(&track.artist_name, artist, album, y, 16., c.ink);
-        cell(record.unwrap_or("—"), album, end, y, 15., c.muted);
+        if show_release {
+            cell(record.unwrap_or("—"), album, end, y, 15., c.muted);
+        }
     }
-    let duration = track.time();
-    aligned(right, &duration, 15., c.ink);
+    if show_release {
+        aligned(right, &track.time(), 15., c.ink);
+    }
     let x = rect.right() - 17.;
     p.add(egui::Shape::line(
         vec![
@@ -542,13 +748,13 @@ impl PoetApp {
         let Some(search) = &mut self.lyrics else {
             return;
         };
-        search.poll();
+        search.poll(ctx);
         let mut close = false;
         let mut import = false;
         let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.heading("Поиск песен в LRCLIB");
+                ui.heading("Поиск песен");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     close = ui.button("Закрыть").clicked();
                 });
@@ -561,7 +767,11 @@ impl PoetApp {
             }
         });
         if import {
-            if let Some(text) = search.selected_version().map(|v| v.text.clone()) {
+            if let Some(text) = search
+                .selected_version()
+                .and_then(|v| v.text.as_ref())
+                .map(|t| t.body.clone())
+            {
                 self.lyrics = None;
                 self.insert_original(ctx, &text);
             }
@@ -573,30 +783,65 @@ impl PoetApp {
 }
 
 #[cfg(test)]
-fn fixture_track(id: u64, name: &str, artist: &str, album: &str, text: &str) -> Track {
-    Track {
-        id,
-        artist_name: artist.into(),
-        track_name: name.into(),
-        album_name: Some(album.into()),
-        duration: Some(220.),
-        plain_lyrics: Some(text.into()),
-        instrumental: false,
+fn fixture_track(id: u64, name: &str, artist: &str, album: &str, text: &str) -> (Track, String) {
+    (
+        Track {
+            id,
+            artist_name: artist.into(),
+            track_name: name.into(),
+
+            album_name: Some(album.into()),
+            duration: Some(220.),
+        },
+        text.to_string(),
+    )
+}
+
+#[cfg(test)]
+fn preloaded(rows: Vec<(Track, String)>) -> Vec<Song> {
+    let texts: HashMap<_, _> = rows.iter().map(|(track, text)| (track.id, text)).collect();
+    let mut songs = group_tracks(rows.iter().map(|(track, _)| track.clone()).collect());
+    for song in &mut songs {
+        let mut index = 0;
+        while index < song.versions.len() {
+            let id = song.versions[index].track.id;
+            let body = texts[&id].replace("\r\n", "\n");
+            let selected = song.loaded(
+                index,
+                LoadedText {
+                    id,
+                    source: Source::Lrclib,
+                    body,
+                },
+            );
+            if selected == index {
+                index += 1;
+            }
+        }
     }
+    songs
 }
 
 #[cfg(test)]
 impl Search {
+    pub(super) fn local_server(&mut self, address: std::net::SocketAddr) {
+        self.catalog = Catalog::local(address);
+    }
+
     pub(super) fn delayed_fixture(&mut self) -> impl FnOnce() {
         let (tx, rx) = mpsc::channel();
-        self.pending = Some(rx);
+        self.pending = Some(Pending {
+            source: Source::Lrclib,
+            request: Request::Search("первый запрос".into()),
+            receiver: rx,
+        });
         self.query = "первый запрос".into();
-        move || assert!(tx.send(Ok(Vec::new())).is_err())
+        move || assert!(tx.send(Ok(Reply::Matches(Vec::new()))).is_err())
     }
 
     pub(super) fn results_fixture(&mut self) {
         self.query = "белый теплоход".into();
-        self.results = Some(group_tracks(vec![
+        self.results = Some(preloaded(vec![
             fixture_track(
                 0,
                 "Белый теплоход",
@@ -623,7 +868,7 @@ impl Search {
 
     pub(super) fn long_fixture(&mut self) {
         self.query = "Песня".into();
-        self.results = Some(group_tracks(
+        self.results = Some(preloaded(
             (0..24)
                 .map(|id| {
                     fixture_track(
@@ -641,45 +886,123 @@ impl Search {
 
 #[test]
 fn lyrics_groups_only_matching_names_and_texts() {
-    let rows: Vec<Track> = serde_json::from_str(r#"[
-        {"id":1,"artistName":"Группа","trackName":"Ветер","albumName":"А","duration":200,"instrumental":false,"plainLyrics":"Тёплый ветер!\r\nНад рекой"},
-        {"id":2,"artistName":" ГРУППА ","trackName":"ветер","albumName":"Б","duration":202,"instrumental":false,"plainLyrics":"теплый ветер над рекой."},
-        {"id":3,"artistName":"Группа","trackName":"Ветер","instrumental":false,"plainLyrics":"Тёплый ветер над рекой\nТёплый ветер над рекой"},
-        {"id":4,"artistName":"Другой","trackName":"Ветер","instrumental":false,"plainLyrics":"Тёплый ветер над рекой"},
-        {"id":5,"artistName":"Группа","trackName":"Море","instrumental":false,"plainLyrics":"Тёплый ветер над рекой"},
-        {"id":6,"artistName":"Группа","trackName":"Ветер","instrumental":false,"plainLyrics":"Тёплый ветер над водой"},
-        {"id":7,"artistName":"Группа","trackName":"Ветер","instrumental":false,"plainLyrics":null},
-        {"id":8,"artistName":"Группа","trackName":"Ветер","instrumental":true,"plainLyrics":"Instrumental"}
-    ]"#).unwrap();
+    let rows = vec![
+        fixture_track(1, "Ветер", "Группа", "А", "Тёплый ветер!\r\nНад рекой"),
+        fixture_track(2, "ветер", " ГРУППА ", "Б", "теплый ветер над рекой"),
+        fixture_track(
+            3,
+            "Ветер",
+            "Группа",
+            "В",
+            "Тёплый ветер над рекой\nТёплый ветер над рекой",
+        ),
+        fixture_track(4, "Ветер", "Другой", "Г", "Тёплый ветер над рекой"),
+        fixture_track(5, "Море", "Группа", "Д", "Тёплый ветер над рекой"),
+        fixture_track(6, "Ветер", "Группа", "Е", "Тёплый ветер над водой"),
+    ];
     assert_eq!(
         text_key("[Куплет 1]\nВе́тер\nПрипев:\nТише"),
         text_key("ветер тише")
     );
     assert_ne!(text_key("без сна"), text_key("бездна"));
-    let songs = group_tracks(rows);
+    let songs = preloaded(rows);
     assert_eq!(songs.len(), 3);
     assert_eq!(songs[0].versions.len(), 3);
-    assert_eq!(songs[0].versions[0].releases, ["А  ·  3:20", "Б  ·  3:22"]);
-    assert_eq!(songs[0].versions[0].text, "Тёплый ветер!\nНад рекой");
+    assert_eq!(songs[0].versions[0].releases, ["А  ·  3:40", "Б  ·  3:40"]);
+    assert_eq!(
+        songs[0].versions[0].text.as_ref().unwrap().body,
+        "Тёплый ветер!\nНад рекой"
+    );
     assert_eq!(songs[0].versions[2].track.id, 6);
 }
 
 #[test]
-#[ignore = "requires LRCLIB network access"]
+#[ignore = "requires live services, traditional folk songs only"]
+fn lyrics_live_folk_text() {
+    let catalog = Catalog::default();
+    for (source, query, id) in [
+        (Source::Lrclib, "Чёрный ворон народная", 3399660),
+        (Source::Akkords, "Ой, то не вечер", 15293),
+    ] {
+        let Reply::Matches(rows) = catalog
+            .fetch(source, &Request::Search(query.into()))
+            .unwrap()
+        else {
+            panic!()
+        };
+        let track = rows
+            .into_iter()
+            .find(|t| t.id == id)
+            .expect("reference song in search results");
+        let Reply::Text(returned, body) = catalog.fetch(source, &Request::Lyrics(track)).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(returned, id);
+        let lines = body
+            .lines()
+            .filter(|l| l.chars().filter(|c| ('а'..='я').contains(c)).count() >= 5)
+            .count();
+        eprintln!("{}: {lines} lines with Cyrillic text", source.name());
+        assert!(lines >= 15);
+        assert!(!body.contains("<span") && !body.contains("<p "));
+        if source == Source::Akkords {
+            assert!(!body.contains("Am") && !body.contains("E7"));
+            assert!(body.contains("Куплет 4"));
+        }
+    }
+}
+
+#[test]
+#[ignore = "live NetEase lookup of the 1860 song Kalinka, no credentials"]
+fn lyrics_live_netease_kalinka() {
+    let catalog = Catalog::default();
+    let Reply::Matches(rows) = catalog
+        .fetch(Source::NetEase, &Request::Search("Калинка".into()))
+        .unwrap()
+    else {
+        panic!()
+    };
+    let track = rows
+        .into_iter()
+        .find(|t| t.id == 1832360670)
+        .expect("reference recording of Kalinka in NetEase");
+    let Reply::Text(_, body) = catalog
+        .fetch(Source::NetEase, &Request::Lyrics(track))
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(name_key(&body).contains("калинка") && body.lines().count() >= 16);
+    assert!(!body.contains("[00:") && !body.contains("作词"));
+}
+
+#[test]
+#[ignore = "live Lrcmux lookup of the traditional song Black Raven, no credentials"]
+fn lyrics_live_lrcmux_folk_song() {
+    let catalog = Catalog::default();
+    let request = Request::Search("Кукрыниксы — Чёрный ворон".into());
+    let Reply::Direct(track, body) = catalog.fetch(Source::Lrcmux, &request).unwrap() else {
+        panic!()
+    };
+    assert_eq!(name_key(&track.track_name), "черный ворон");
+    assert!(name_key(&body).contains("ворон") && body.lines().count() >= 15);
+    assert!(!body.contains("[00:"));
+}
+
+#[test]
+#[ignore = "requires LRCLIB and Akkords.pro network access (metadata only)"]
 fn lyrics_live_search() {
-    // Validate the full search route with a no-match query, then check live metadata.
-    assert!(search("poetrhymersearchtest0b3d8d121f82")
-        .unwrap()
-        .is_empty());
-    for query in ["Кино Группа крови", "Coldplay Yellow"] {
-        let rows: Vec<serde_json::Value> = request(
-            &client().unwrap(),
-            "https://lrclib.net/api/v2/search",
-            &[("q", query)],
-        )
-        .unwrap()
-        .json()
-        .unwrap();
-        assert!(rows.iter().any(|row| row["hasPlainLyrics"] == true));
+    let catalog = Catalog::default();
+    for source in [Source::Lrclib, Source::Akkords] {
+        let Reply::Matches(rows) = catalog
+            .fetch(source, &Request::Search("Первый снег".into()))
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(rows
+            .iter()
+            .any(|row| name_key(&row.track_name) == "первый снег"));
     }
 }

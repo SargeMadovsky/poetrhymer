@@ -311,6 +311,8 @@ mod tests {
                 stress_marks: vec![],
                 cover_edit: None,
                 cover_position: None,
+                secondary_guard: None,
+                secondary: Default::default(),
                 meter_overrides: vec![],
             })
             .collect();

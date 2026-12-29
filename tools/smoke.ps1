@@ -11,6 +11,9 @@ param(
     [switch]$DyslexicInterface,
     [string[]]$Cases = @('files', 'dictionary-cache', 'rhymes-list@1', 'rhymes-pages', 'rhymes-compact@1.25', 'preview@1.5',
         'formatter', 'stress', 'meter', 'navigation', 'stanzas', 'history', 'restart',
+        'cover', 'rhythm', 'rhythm-cover', 'rhythm-words', 'rhythm-cover-stress@1', 'rhythm-popup@1', 'rhythm-narrow@1.25',
+        'rhythm-cover-words', 'rhythm-cover-words-wide', 'rhythm-cover-words-narrow@1.5',
+        'rhythm-columns', 'rhythm-cover-columns', 'rhythm-cover-columns-wide', 'rhythm-cover-columns-narrow@1.5',
         'rhymes-keyboard@1', 'stress-keyboard@1', 'focus', 'focus-stress@1', 'focus-meter@1.25', 'stress-clean@1',
         'menu-pinned@1', 'rhymes-no-exact@1', 'rhymes-manual@1.25', 'meter-keyboard@1', 'find-keyboard@1',
         'find-history@1', 'find-dictionary@1', 'fonts@1')
@@ -54,6 +57,10 @@ try {
         if ($case -notmatch '^([a-z-]+)(?:@(1|1\.25|1\.5))?$') { throw "Invalid case $case" }
         $mode = $Matches[1]
         if ($mode -notin @('files', 'dictionary-cache', 'rhymes-list', 'rhymes-pages', 'rhymes-compact', 'preview', 'formatter',
+                'cover', 'rhythm', 'rhythm-cover', 'rhythm-words', 'rhythm-stress', 'rhythm-popup', 'rhythm-narrow',
+                'rhythm-cover-words', 'rhythm-cover-words-wide', 'rhythm-cover-words-narrow', 'rhythm-cover-words-stress', 'rhythm-words-narrow', 'rhythm-cover-stress', 'rhythm-cover-narrow',
+                'rhythm-columns', 'rhythm-columns-stress', 'rhythm-columns-narrow', 'rhythm-cover-columns', 'rhythm-cover-columns-wide',
+                'rhythm-cover-columns-hover', 'rhythm-cover-columns-stress', 'rhythm-cover-columns-narrow',
                 'stress', 'stress-dictionary', 'meter', 'navigation', 'stanzas', 'history',
                 'restart', 'rhymes-syllables', 'updates', 'menu', 'rhymes-keyboard', 'stress-keyboard',
                 'meter-keyboard', 'find-keyboard', 'find-history', 'find-dictionary',

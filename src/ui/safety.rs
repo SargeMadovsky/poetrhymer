@@ -4,6 +4,7 @@ use super::*;
 pub(super) struct Opening {
     pub path: PathBuf,
     pub text: String,
+    cover: Option<(storage::CoverFile, bool)>,
     pub reply: mpsc::Receiver<history::Metadata>,
 }
 
@@ -94,8 +95,25 @@ impl PoetApp {
                 return;
             }
         };
-        let (left, title) = if from_txt {
+        self.read_annotations(path, raw, Some((file, from_txt)));
+    }
+
+    fn finish_cover(
+        &mut self,
+        path: PathBuf,
+        raw: String,
+        file: storage::CoverFile,
+        from_txt: bool,
+        snapshot: Option<DocumentState>,
+    ) {
+        if from_txt {
             self.flush_typing();
+        }
+        let original = from_txt.then(|| history::Annotations {
+            stress_marks: std::mem::take(&mut self.stress_marks),
+            meter_overrides: std::mem::take(&mut self.meter_overrides),
+        });
+        let (left, title) = if from_txt {
             self.reset_tab_view();
             (
                 std::mem::take(&mut self.text),
@@ -114,14 +132,35 @@ impl PoetApp {
         } else {
             (file.right.clone(), left)
         };
+        let primary_left = file.primary_left;
         self.replace_document(main, Some(path));
         self.secondary_text = secondary;
-        self.right_chosen = !file.primary_left;
+        self.right_chosen = !primary_left;
+        if let Some(state) = snapshot {
+            if state.text == self.text {
+                self.stress_marks = state.stress_marks;
+                self.meter_overrides = state.meter_overrides;
+                self.rhyme_links = state.rhyme_links;
+                if state.secondary_guard == Some(history::text_id(&self.secondary_text)) {
+                    self.secondary = state.secondary;
+                }
+            }
+        }
+        if let Some(notes) = original {
+            if primary_left {
+                self.stress_marks = notes.stress_marks;
+                self.meter_overrides = notes.meter_overrides;
+            } else if different || notes != history::Annotations::default() {
+                self.secondary = notes;
+            }
+        }
+        self.secondary.validate(&self.secondary_text);
         self.document_title = title;
         self.saved_title.clone_from(&self.document_title);
         self.saved_text = Some(raw);
         self.saved_cover = Some(file);
         self.editor_tab = EditorTab::Cover;
+        self.schedule_stress();
         self.record_revision("Открытие кавера");
         self.set_status(
             if different {
@@ -138,20 +177,67 @@ impl PoetApp {
     pub(super) fn begin_open(&mut self, path: PathBuf, text: String) {
         if storage::is_cover(&path) {
             self.open_cover(path, text, false);
-            return;
+        } else {
+            self.read_annotations(path, text, None);
         }
+    }
+
+    fn read_annotations(
+        &mut self,
+        path: PathBuf,
+        text: String,
+        cover: Option<(storage::CoverFile, bool)>,
+    ) {
         if let Some(h) = &self.history {
-            match h.request_metadata(path.clone(), text.clone()) {
-                Ok(reply) => self.opening = Some(Opening { path, text, reply }),
+            let primary = cover.as_ref().map_or(&text, |(file, _)| {
+                if file.primary_left {
+                    &file.left
+                } else {
+                    &file.right
+                }
+            });
+            match h.request_metadata(path.clone(), primary.clone()) {
+                Ok(reply) => {
+                    self.opening = Some(Opening {
+                        path,
+                        text,
+                        cover,
+                        reply,
+                    })
+                }
                 Err(e) => self.set_status(format!("Ошибка чтения разметки: {e}"), true),
             }
         } else {
-            self.finish_open(path, text, None);
+            if let Some((file, from_txt)) = cover {
+                self.finish_cover(path, text, file, from_txt, None);
+            } else {
+                self.finish_open(path, text, None);
+            }
             self.set_status(
                 "История недоступна. Файл открыт без локальной разметки.",
                 true,
             );
         }
+    }
+
+    fn complete_open(&mut self, opening: Opening, state: Option<DocumentState>) {
+        if let Some((file, from_txt)) = opening.cover {
+            self.finish_cover(opening.path, opening.text, file, from_txt, state);
+        } else {
+            self.finish_open(opening.path, opening.text, state);
+        }
+    }
+
+    #[cfg(any(test, feature = "smoke"))]
+    pub(super) fn wait_for_metadata(&mut self) -> Result<(), String> {
+        if let Some(pending) = self.opening.take() {
+            let snapshot = pending
+                .reply
+                .recv_timeout(Duration::from_secs(10))
+                .map_err(|e| e.to_string())??;
+            self.complete_open(pending, snapshot);
+        }
+        Ok(())
     }
 
     fn choose_recovery(&mut self, history: bool) {
@@ -240,7 +326,7 @@ impl PoetApp {
                     format!("Не удалось прочитать разметку. Файл не открыт. {e}"),
                     true,
                 ),
-                Ok(Ok(snapshot)) => self.finish_open(opening.path, opening.text, snapshot),
+                Ok(Ok(snapshot)) => self.complete_open(opening, snapshot),
                 Err(mpsc::TryRecvError::Disconnected) => self.set_status(
                     "Не удалось прочитать разметку. Исходный документ остаётся открытым.",
                     true,
@@ -606,6 +692,7 @@ mod tests {
         app.opening = Some(Opening {
             path: "second.txt".into(),
             text: "второй".into(),
+            cover: None,
             reply,
         });
         let mut input = egui::RawInput::default();

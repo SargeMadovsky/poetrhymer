@@ -1,151 +1,32 @@
+//! Each text has a single editor. The scheme sits beside or below the text.
+//! Both syllable views lay out the editor itself in editable syllable rows.
 use super::{
-    baseline, egui, fonts::verse_detail, meter, palette, stress, Color32, FontId, RichText, Stroke,
+    baseline, chrome, core, egui, formatter, meter, palette,
+    storage::{AnalysisOptions, MeterView},
+    stress, verse_font, Color32, FontId, PoetApp, RichText, Stroke,
 };
 use egui::{pos2, vec2, Align2, Rect, Shape};
 use std::{borrow::Cow, sync::Arc};
+mod columns;
 
-const MISSED_BEAT: &str = "По размеру здесь ожидается ударение, но слог безударный.";
-pub(super) const VERSE_HEIGHT: f32 = 72.0;
-const SYLLABLE_HEIGHT: f32 = 38.0;
-const SYLLABLE_SIZE: f32 = 16.0;
-const ROW: f32 = 32.0;
-const CAPTION_GAP: f32 = 12.0;
-const CELL_KEYS: &str =
-    "Enter — перейти к слогу в тексте. Ctrl+Enter — выбрать ударение в многосложном слове.";
+const MISSED_BEAT: &str = "На сильной позиции безударный слог. В стихах это допустимо.";
+const BAND: f32 = 31.;
+const CELL_KEYS: &str = "Enter — перейти к слогу в тексте. Ctrl+Enter — выбрать ударение.";
+const COUNTER: f32 = 44.;
+const VIEWS: [(MeterView, &str, &str); 3] = [
+    (MeterView::Scheme, "Схема", "Показать рисунок ударений рядом с текстом"),
+    (MeterView::Syllables, "По слогам", "Разбить строки на слоги и редактировать текст прямо в них"),
+    (MeterView::Columns, "Колонки", "Выровнять слоги по вертикали. Наведите на слог, чтобы сравнить эту позицию во всех строках."),
+];
 
-pub(super) enum View {
-    Symbols,
-    Syllables(egui::layers::ShapeIdx),
-}
-
-impl View {
-    // Reserve space behind the editor so the bands never tint text, selections or the caret.
-    pub(super) fn begin(ui: &egui::Ui, symbols: bool) -> Self {
-        if symbols {
-            Self::Symbols
-        } else {
-            Self::Syllables(ui.painter().add(Shape::Noop))
-        }
-    }
-}
-
-fn column_width(ui: &egui::Ui) -> f32 {
-    // Reserve the line numbers and try to fit nine syllables at a readable size.
-    ((ui.clip_rect().width() - super::LINE_NUMBER_GUTTER - ui.spacing().button_padding.x) / 9.0)
-        .floor()
-        .clamp(42.0, 60.0)
-}
-
-/// Keep TextEdit's original character indices, but place its caret and selection
-/// in the cells. Only analyzed rows get their lettering from paint_syllable.
-pub(super) fn layout_syllables(
-    ui: &egui::Ui,
-    mut job: egui::text::LayoutJob,
-    analysis: Option<&meter::Analysis>,
-) -> Arc<egui::Galley> {
-    let colors = palette(ui);
-    for part in &mut job.sections {
-        if part.format.line_height == Some(VERSE_HEIGHT) {
-            part.format.line_height = Some(SYLLABLE_HEIGHT);
-            if analysis.is_some() && part.format.color != Color32::TRANSPARENT {
-                part.format.font_id = verse_detail(SYLLABLE_SIZE);
-            }
-        }
-    }
-    let source = super::hanging::layout(ui, job);
-    // Until analysis is ready the editor can wrap at the available width.
-    let Some(analysis) = analysis else {
-        return source;
-    };
-    let width = column_width(ui);
-    let id = ui.make_persistent_id("syllable_layout");
-    type Cached = (Arc<egui::Galley>, f32, Arc<egui::Galley>);
-    if let Some((previous, w, result)) = ui.data(|data| data.get_temp::<Cached>(id)) {
-        if w == width && Arc::ptr_eq(&source, &previous) {
-            return result;
-        }
-    }
-    let mut result = (*source).clone();
-    // The hidden editor glyphs, gutter, caption and even shrunken syllables
-    // share the baseline of a full-size syllable centered in the cell.
-    let offset = baseline::from_center(ui, verse_detail(SYLLABLE_SIZE)) + 1.0;
-    for line in &analysis.lines {
-        let row = &mut result.rows[line.index];
-        let y = row.rect.center().y + offset;
-        row.visuals = Default::default();
-        let mut first = 0;
-        for (col, span) in line.syllable_spans.iter().enumerate() {
-            let raw = &source.text()[span.clone()];
-            let end = first + raw.chars().count();
-            let letters = &mut row.glyphs[first..end];
-            first = end;
-            let start = letters.iter().position(|g| !g.chr.is_whitespace()).unwrap();
-            let last = letters
-                .iter()
-                .rposition(|g| !g.chr.is_whitespace())
-                .unwrap();
-            let x = letters[start].pos.x;
-            let length = letters[last].max_x() - x;
-            let scale = ((width - 10.0) / length).min(1.0);
-            let left = col as f32 * width;
-            let offset = left + (width - length * scale) * 0.5;
-            for glyph in letters {
-                glyph.pos.y = y;
-                glyph.pos.x = (offset + (glyph.pos.x - x) * scale).clamp(left, left + width);
-                glyph.advance_width *= scale;
-                // Preserve search matches and the selected rhyme behind the new lettering.
-                let bg = source.job.sections[glyph.section_index as usize]
-                    .format
-                    .background;
-                if bg != Color32::TRANSPARENT {
-                    let highlight =
-                        Rect::from_x_y_ranges(glyph.pos.x..=glyph.max_x(), row.rect.y_range());
-                    // Syllables retain their stress colors instead of the search's
-                    // lettering. Keep the active match legible and mark it above the word.
-                    if bg == colors.active_match {
-                        row.visuals
-                            .mesh
-                            .add_colored_rect(highlight, colors.grid_match);
-                        let edge = highlight.with_max_y(highlight.top() + 2.0);
-                        row.visuals
-                            .mesh
-                            .add_colored_rect(edge, colors.grid_match_edge);
-                    } else {
-                        row.visuals.mesh.add_colored_rect(highlight, bg);
-                    }
-                }
-            }
-        }
-        row.rect.min.x = row.glyphs[0].pos.x;
-        row.rect.max.x = row.glyphs.last().unwrap().max_x();
-        row.visuals.glyph_index_start = row.visuals.mesh.indices.len();
-        row.visuals.mesh_bounds = row.visuals.mesh.calc_bounds();
-    }
-    result.rect.max.x = result
-        .rows
-        .iter()
-        .map(|r| r.rect.right())
-        .fold(0.0, f32::max);
-    result.mesh_bounds = result.rows.iter().fold(Rect::NOTHING, |bounds, row| {
-        bounds.union(row.visuals.mesh_bounds)
-    });
-    result.num_vertices = result
-        .rows
-        .iter()
-        .map(|r| r.visuals.mesh.vertices.len())
-        .sum();
-    result.num_indices = result
-        .rows
-        .iter()
-        .map(|r| r.visuals.mesh.indices.len())
-        .sum();
-    let result = Arc::new(result);
-    ui.data_mut(|data| data.insert_temp(id, (source, width, result.clone())));
-    result
+pub(super) fn focus_inset(tools: AnalysisOptions) -> f32 {
+    12. + if tools.syllables { COUNTER } else { 0. }
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct Hit {
+    pub cell: egui::Id,
+    pub secondary: bool,
     pub line: usize,
     pub byte: usize,
     pub inspect_stress: bool,
@@ -174,25 +55,6 @@ fn columns(line: &meter::Line, model: meter::Detection, feet: Option<usize>) -> 
     line.vowels.len().max(required)
 }
 
-// A stanza shares one right edge, including short lines between longer ones.
-fn rows(analysis: &meter::Analysis, symbols: bool) -> impl Iterator<Item = (&meter::Line, usize)> {
-    analysis
-        .lines
-        .chunk_by(|a, b| a.index + 1 == b.index)
-        .flat_map(move |stanza| {
-            let cols = if symbols {
-                0
-            } else {
-                stanza
-                    .iter()
-                    .map(|line| line.vowels.len())
-                    .max()
-                    .unwrap_or(0)
-            };
-            stanza.iter().map(move |line| (line, cols))
-        })
-}
-
 fn caption(model: meter::Detection, feet: usize) -> String {
     match model {
         meter::Detection::Regular(m) => format!("{} · {}", m.name(), feet),
@@ -200,21 +62,457 @@ fn caption(model: meter::Detection, feet: usize) -> String {
     }
 }
 
-fn caption_fits(ui: &egui::Ui, columns: usize, width: f32) -> bool {
-    let right = super::LINE_NUMBER_GUTTER + columns as f32 * column_width(ui) + CAPTION_GAP;
-    right + width + 6.0 <= ui.clip_rect().width()
+pub(super) struct Lane {
+    pub text_width: f32,
+    pub count_x: Option<f32>,
+    x: f32,
+    step: f32,
+    grid: columns::Grid,
+    per_row: usize,
+    beside: bool,
+    tools: AnalysisOptions,
 }
 
-fn paint_marker(body: &egui::Painter, rect: Rect, color: Color32, missed: bool) {
-    let rail = Rect::from_min_size(rect.min, vec2(3.0, rect.height()));
-    if missed {
-        let center = rail.center();
-        body.rect_filled(rail.with_max_y(center.y - 6.0), 0.0, color);
-        body.rect_filled(rail.with_min_y(center.y + 6.0), 0.0, color);
-        body.circle_stroke(center, 3.0, Stroke::new(1.5_f32, color));
-    } else {
-        body.rect_filled(rail, 0.0, color);
+impl Lane {
+    pub fn solo(room: f32, longest: usize, tools: AnalysisOptions) -> Self {
+        let room = room.max(120.);
+        let beside = tools.meter && !tools.syllable_rows() && room >= 500.;
+        let margin = if beside { (room * 0.42).floor() } else { 0. };
+        let count = if tools.syllables {
+            COUNTER
+        } else if beside {
+            16.
+        } else {
+            0.
+        };
+        let text_width = room - margin - count;
+        let mut lane = Self::below(if beside { margin } else { text_width }, longest, tools);
+        lane.text_width = text_width;
+        lane.beside = beside;
+        lane.x = if beside { text_width + count } else { 0. };
+        let end = if tools.syllable_rows() {
+            (lane.step * longest as f32).min(text_width)
+        } else {
+            text_width
+        };
+        lane.count_x = tools.syllables.then_some(end + count / 2.);
+        lane
     }
+
+    pub fn below(width: f32, longest: usize, tools: AnalysisOptions) -> Self {
+        let (min, max) = match tools.view {
+            MeterView::Scheme => (23., 54.),
+            MeterView::Syllables | MeterView::Columns => (38., columns::MAX_STEP),
+        };
+        let slots = longest.clamp(1, ((width / min).floor() as usize).max(1));
+        // A forced model can be longer than the longest typed line.
+        let per_row = slots.max((width / max).floor() as usize);
+        let step = (width / per_row as f32).min(max);
+        Self {
+            text_width: width,
+            count_x: None,
+            x: 0.,
+            step,
+            grid: columns::Grid::default(),
+            per_row,
+            beside: false,
+            tools,
+        }
+    }
+
+    fn extra(&self, cells: usize, rows: usize) -> f32 {
+        let bands = cells.div_ceil(self.per_row);
+        let shared = if self.beside { rows } else { 0 };
+        bands.saturating_sub(shared) as f32 * BAND
+    }
+
+    // Reserve the same space while typing and waiting for dictionary results.
+    // A forced model may add unfilled positions past the end of a short line.
+    pub fn space(
+        &self,
+        ui: &egui::Ui,
+        source: Arc<egui::Galley>,
+        track: &Track<'_>,
+    ) -> Arc<egui::Galley> {
+        if self.tools.syllable_rows() {
+            return columns::layout(ui, source, track, self, &[]);
+        }
+        let mut spaces = Vec::new();
+        let mut line = 0;
+        let mut rows = 0;
+        if self.tools.meter {
+            for (i, row) in source.rows.iter().enumerate() {
+                rows += 1;
+                if row.ends_with_newline || i + 1 == source.rows.len() {
+                    let n = track
+                        .meter
+                        .and_then(|a| {
+                            let verse = a.line(line)?;
+                            let (model, feet) = a.row_model(verse, track.overrides);
+                            Some(columns(verse, model, feet))
+                        })
+                        .unwrap_or_else(|| track.lines.get(line).map_or(0, |l| l.syllables));
+                    let extra = self.extra(n, rows);
+                    if extra > 0. {
+                        spaces.push((i, extra));
+                    }
+                    rows = 0;
+                    line += 1;
+                }
+            }
+        }
+        let id = ui.make_persistent_id(("rhythm_spacing", track.secondary));
+        type Cached = (Arc<egui::Galley>, Vec<(usize, f32)>, Arc<egui::Galley>);
+        if let Some((old, gaps, result)) = ui.data(|d| d.get_temp::<Cached>(id)) {
+            if Arc::ptr_eq(&old, &source) && gaps == spaces {
+                return result;
+            }
+        }
+        let mut out = (*source).clone();
+        // Let the font lay out glyphs, highlights and underlines at their
+        // natural height. egui's fixed line_height pins glyphs to the top
+        // and draws underlines at the bottom of the full line instead.
+        let mut y = source.rect.top();
+        let mut next = spaces.iter().peekable();
+        out.mesh_bounds = Rect::NOTHING;
+        let scale = source.pixels_per_point;
+        for (i, row) in out.rows.iter_mut().enumerate() {
+            let height = row.rect.height().max(40.);
+            let shift = y + (height - row.rect.height()) * 0.5 - row.rect.top();
+            let delta = vec2(0., (shift * scale).round() / scale);
+            row.rect.min.y = y;
+            y += height;
+            row.rect.max.y = y;
+            for glyph in &mut row.glyphs {
+                glyph.pos += delta;
+            }
+            row.visuals.mesh.translate(delta);
+            row.visuals.mesh_bounds = row.visuals.mesh_bounds.translate(delta);
+            out.mesh_bounds = out.mesh_bounds.union(row.visuals.mesh_bounds);
+            if let Some((_, height)) = next.next_if(|(at, _)| *at == i) {
+                y += height;
+            }
+        }
+        out.rect.max.y = y;
+        let out = Arc::new(out);
+        ui.data_mut(|d| d.insert_temp(id, (source, spaces, out.clone())));
+        out
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Track<'a> {
+    pub secondary: bool,
+    pub lines: &'a [core::LineInfo],
+    pub meter: Option<&'a meter::Analysis>,
+    pub stress: Option<&'a stress::Analysis>,
+    pub overrides: &'a [meter::Override],
+    pub numbers: bool,
+}
+
+impl Track<'_> {
+    fn cells(&self, line: &core::LineInfo) -> usize {
+        if let Some(analysis) = self.meter.filter(|_| !self.overrides.is_empty()) {
+            if let Some(verse) = analysis.line(line.index) {
+                let (model, feet) = analysis.row_model(verse, self.overrides);
+                return columns(verse, model, feet);
+            }
+        }
+        line.syllables
+    }
+
+    pub fn longest(&self) -> usize {
+        self.lines.iter().map(|l| self.cells(l)).max().unwrap_or(1)
+    }
+}
+
+pub(super) struct Overlay {
+    pub line: Option<usize>,
+    pub secondary: bool,
+    pub hit: Option<Hit>,
+    pub count: Option<(bool, usize)>,
+    pub stress: Option<(bool, usize, egui::Pos2)>,
+    pub caret: Option<Rect>,
+    pub pair: Option<[(std::ops::Range<usize>, Rect); 2]>,
+    background: [egui::layers::ShapeIdx; 2],
+    bands: columns::Bands,
+}
+
+impl Overlay {
+    pub fn begin(ui: &egui::Ui, line: Option<usize>, secondary: bool) -> Self {
+        Self {
+            line,
+            secondary,
+            hit: None,
+            count: None,
+            stress: None,
+            caret: None,
+            pair: None,
+            background: std::array::from_fn(|_| ui.painter().add(Shape::Noop)),
+            bands: columns::Bands::begin(ui),
+        }
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &egui::Ui,
+        output: &egui::text_edit::TextEditOutput,
+        track: &Track<'_>,
+        lane: &Lane,
+    ) {
+        let galley = &output.galley;
+        let origin = output.galley_pos;
+        let text = galley.text();
+        let colors = palette(ui);
+        let response = &output.response;
+        if response.has_focus() || response.clicked() {
+            self.secondary = track.secondary;
+        }
+        if self.secondary == track.secondary {
+            let cursor = output.cursor_range.map(|r| r.primary).or_else(|| {
+                output
+                    .state
+                    .cursor
+                    .char_range()
+                    .map(|r| galley.from_ccursor(r.primary))
+            });
+            if let Some(cursor) = cursor {
+                let caret = galley.pos_from_cursor(&cursor).translate(origin.to_vec2());
+                self.caret = Some(
+                    if lane.tools.meter && !lane.beside && !lane.tools.syllable_rows() {
+                        caret.with_max_y(caret.bottom() + BAND)
+                    } else {
+                        caret
+                    },
+                );
+                let pc = cursor.pcursor;
+                if response.has_focus() || self.line.is_none() {
+                    self.line = Some(pc.paragraph);
+                }
+                let word = track
+                    .lines
+                    .get(pc.paragraph)
+                    .filter(|l| !response.changed() && l.section.is_none())
+                    .and_then(|l| text.get(l.span.clone()))
+                    .and_then(|line| {
+                        let at = core::char_to_byte(line, pc.offset);
+                        stress::word_at(line, at).map(|span| &line[span])
+                    })
+                    .filter(|s| stress::needs_mark(s))
+                    .map(stress::clean);
+                ui.data_mut(|d| {
+                    d.insert_temp(response.id.with("stress_anchor"), caret.left_top());
+                    let id = response.id.with("stress_word");
+                    if let Some(word) = word {
+                        d.insert_temp(id, word);
+                    } else {
+                        d.remove::<String>(id);
+                    }
+                });
+            }
+        }
+        let split = lane.tools.syllable_rows();
+        let banded = lane.tools.columns();
+        if lane.tools.stress && !split {
+            super::written_accents(ui, galley, origin);
+            if let Some(analysis) = track.stress.filter(|_| !response.changed()) {
+                if let Some((start, _, pos)) =
+                    super::paint_stresses(ui, galley, origin, response, analysis)
+                {
+                    if response.clicked() {
+                        self.stress = Some((track.secondary, start, pos));
+                    }
+                }
+            }
+        }
+        if response.changed() {
+            if banded && !track.secondary {
+                self.bands.finish(ui);
+            }
+            return;
+        }
+        let numbers = track
+            .numbers
+            .then(|| core::verse_numbers(text, track.lines));
+        let counts = lane.count_x.map(|_| formatter::alignment::counts(text));
+        let grid_id = response.id.with("inline_meter");
+        #[cfg(test)]
+        if !track.secondary {
+            ui.data_mut(|d| d.insert_temp("meter_grid_id".into(), grid_id));
+        }
+        let clip = ui.clip_rect();
+        let side = usize::from(track.secondary);
+        let paired = self.pair.as_ref().map(|columns| &columns[side]);
+        let widths = banded.then(|| columns::stanza_widths(track.lines));
+        let mut highlight = Rect::NOTHING;
+        let mut line = 0;
+        let mut start = 0;
+        for (end, last) in galley.rows.iter().enumerate() {
+            if !last.ends_with_newline && end + 1 < galley.rows.len() {
+                continue;
+            }
+            let first = &galley.rows[start];
+            let index = line;
+            start = end + 1;
+            line += 1;
+            let top = origin.y + first.rect.top();
+            let bottom = origin.y
+                + galley
+                    .rows
+                    .get(end + 1)
+                    .map_or(galley.rect.bottom(), |r| r.rect.top());
+            if top > clip.bottom() {
+                break;
+            }
+            if bottom < clip.top() {
+                continue;
+            }
+            let center = origin.y + first.rect.center().y;
+            let active = paired.map_or(self.line == Some(index), |(rows, _)| rows.contains(&index));
+            let ink = if active { colors.accent } else { colors.muted };
+            if active
+                && track
+                    .lines
+                    .get(index)
+                    .is_some_and(|l| l.last_word.is_some())
+            {
+                let width = paired.map_or(clip, |(_, area)| *area).x_range();
+                highlight = highlight.union(Rect::from_x_y_ranges(width, top..=bottom));
+            }
+            if let Some(number) = numbers
+                .as_ref()
+                .and_then(|v| v.get(index))
+                .copied()
+                .flatten()
+            {
+                let right = origin.x - 12.;
+                let label =
+                    ui.painter()
+                        .layout_no_wrap(number.to_string(), FontId::proportional(12.), ink);
+                let pos = pos2(
+                    right - label.size().x,
+                    origin.y + baseline::row_y(first) - baseline::ascent(&label),
+                );
+                if active {
+                    ui.painter()
+                        .circle_filled(pos2(pos.x - 5., center + 2.), 2., ink);
+                }
+                ui.painter().galley(pos, label, ink);
+            }
+            if let (Some(offset), Some(count)) = (
+                lane.count_x,
+                counts
+                    .as_ref()
+                    .and_then(|v| v.get(index))
+                    .copied()
+                    .flatten(),
+            ) {
+                let label = format!(
+                    "{}{}",
+                    if count.approximate { "≈" } else { "" },
+                    count.value
+                );
+                let offset = if split && track.lines[index].syllables == 0 {
+                    lane.text_width + COUNTER / 2.
+                } else {
+                    offset
+                };
+                let rect = Rect::from_center_size(
+                    pos2(origin.x + offset, center),
+                    vec2(COUNTER - 4., 29.),
+                );
+                let response =
+                    ui.interact(rect, grid_id.with(("count", index)), egui::Sense::click());
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        true,
+                        format!("Строка {} · слогов {label}", index + 1),
+                    )
+                });
+                if response.hovered() || response.has_focus() {
+                    ui.painter().rect_filled(rect, 5., colors.hover);
+                }
+                ui.painter().text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    label,
+                    FontId::proportional(14.),
+                    ink,
+                );
+                if response
+                    .on_hover_text(if count.approximate {
+                        "Оценка по группам латинских гласных"
+                    } else if split {
+                        "Перейти к началу строки"
+                    } else {
+                        "Показать строку по слогам"
+                    })
+                    .clicked()
+                {
+                    self.count = Some((false, index));
+                }
+            }
+            if let Some(widths) = &widths {
+                let allocated = ((bottom - top) / columns::HEIGHT).round() as usize;
+                self.bands.stanza_width = widths[index].min(lane.row_start(allocated));
+            }
+            self.bands.active = active;
+            if let Some(analysis) = track.meter.filter(|_| lane.tools.meter) {
+                if let Some(verse) = analysis.line(index) {
+                    let y = if lane.beside || split {
+                        center
+                    } else {
+                        origin.y + last.rect.bottom() + BAND / 2.
+                    };
+                    let point = pos2(origin.x + lane.x, y);
+                    if let Some(hit) =
+                        lane.paint(ui, point, (grid_id, galley), verse, track, &mut self.bands)
+                    {
+                        self.hit = Some(hit);
+                    }
+                }
+            } else if banded && self.bands.stanza_width > 0 {
+                let count = track.lines[index].syllables;
+                for (band, cells) in lane.rows(self.bands.stanza_width).enumerate() {
+                    let y = top + band as f32 * columns::HEIGHT;
+                    for c in cells {
+                        let slot = lane.slot(c);
+                        let rect = Rect::from_min_size(
+                            pos2(origin.x + slot.min + 1., y),
+                            vec2(slot.span() - 2., columns::HEIGHT),
+                        );
+                        self.bands.add(
+                            c,
+                            rect,
+                            if c < count {
+                                colors.meter_weak
+                            } else {
+                                colors.meter_gap
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        if highlight.is_positive() {
+            ui.painter().set(
+                self.background[side],
+                Shape::rect_filled(
+                    highlight,
+                    0.,
+                    colors.canvas.lerp_to_gamma(colors.selection, 0.5),
+                ),
+            );
+        }
+        if banded && !track.secondary {
+            self.bands.finish(ui);
+        }
+    }
+}
+
+fn syllable_layout(painter: &egui::Painter, text: &str, color: Color32) -> Arc<egui::Galley> {
+    painter.layout_no_wrap(stress::clean(text), verse_font(), color)
 }
 
 fn paint_syllable(
@@ -222,35 +520,16 @@ fn paint_syllable(
     rect: Rect,
     y: f32,
     text: &str,
-    stressed: bool,
+    accent: Option<Stroke>,
     color: Color32,
-) {
-    let clean = stress::clean(text);
-    let mut layout = painter.layout_no_wrap(clean, verse_detail(SYLLABLE_SIZE), color);
-    if layout.size().x > rect.width() - 6.0 {
-        let font_size = (SYLLABLE_SIZE * (rect.width() - 6.0) / layout.size().x).max(11.0);
-        // Fractional DPI can round a wide syllable past the padded width.
-        // Use the inner padding first, then reduce the type only if needed.
-        for (size, inset) in [(font_size, 2.), (font_size, 0.), (10., 0.)] {
-            let mut job = egui::text::LayoutJob::simple_singleline(
-                layout.text().into(),
-                verse_detail(size),
-                color,
-            );
-            job.wrap.max_width = rect.width() - inset;
-            job.wrap.break_anywhere = true;
-            job.wrap.max_rows = 1;
-            layout = painter.layout_job(job);
-            if !layout.elided {
-                break;
-            }
-        }
-    }
+) -> Rect {
+    let mut mark = Rect::NOTHING;
+    let layout = syllable_layout(painter, text, color);
     let origin = pos2(
         rect.center().x - layout.size().x * 0.5,
         y - baseline::ascent(&layout),
     );
-    if stressed {
+    if let Some(stroke) = accent {
         if let Some(glyph) = layout
             .rows
             .iter()
@@ -261,407 +540,566 @@ fn paint_syllable(
                 origin.x + glyph.pos.x + glyph.advance_width * 0.48,
                 origin.y + 3.0,
             );
-            painter.line_segment(
-                [start, start + vec2(2.4, -2.8)],
-                Stroke::new(1.3_f32, color),
-            );
+            let end = start + vec2(2.4, -2.8);
+            painter.line_segment([start, end], stroke);
+            mark = Rect::from_center_size(start.lerp(end, 0.5), vec2(22., 14.));
         }
     }
     painter.galley(origin, layout, color);
+    mark
 }
 
-/// Syllables occupy the verse row itself. Symbols still sit below the poem.
-pub(super) fn show(
-    ui: &mut egui::Ui,
-    galley: &egui::Galley,
-    origin: egui::Pos2,
-    text: &str,
-    analysis: &meter::Analysis,
-    overrides: &[meter::Override],
-    view: View,
-) -> Option<Hit> {
-    let colors = palette(ui);
-    let symbols = matches!(view, View::Symbols);
-    let mut bands = Vec::new();
-    let left = if symbols {
-        origin.x + super::hanging::left_margin(galley, f32::INFINITY)
-    } else {
-        origin.x
-    };
-    let body_clip = ui.clip_rect();
-    let width = if symbols { 34.0 } else { column_width(ui) };
-    let body = ui.painter().clone();
-    let grid_id = ui.make_persistent_id("inline_meter");
-    #[cfg(test)]
-    ui.data_mut(|data| data.insert_temp("meter_grid_id".into(), grid_id));
-    let first_col = ((body_clip.left() - left) / width).floor().max(0.0) as usize;
-    let end_col = ((body_clip.right() - left) / width).ceil().max(0.0) as usize;
-    let mut hit = None;
-    let mut right = origin.x;
-    for (line, stanza_width) in rows(analysis, symbols) {
-        let Some(row) = galley.rows.get(line.index) else {
-            continue;
-        };
-        let (model, feet) = analysis.row_model(line, overrides);
+// The same rhythm spacing is used in both cover columns. Wrap the cells rather
+// than shrinking an entire song to fit its longest line.
+impl Lane {
+    fn paint(
+        &self,
+        ui: &egui::Ui,
+        origin: egui::Pos2,
+        grid: (egui::Id, &egui::Galley),
+        line: &meter::Line,
+        track: &Track<'_>,
+        bands: &mut columns::Bands,
+    ) -> Option<Hit> {
+        let (grid_id, galley) = grid;
+        let split = self.tools.syllable_rows();
+        let banded = self.tools.columns();
+        let height = if split { columns::HEIGHT } else { BAND };
+        let colors = palette(ui);
+        let (model, feet) = track.meter?.row_model(line, track.overrides);
         let count = columns(line, model, feet);
-        right = right.max(left + count as f32 * width);
-        let top = origin.y + row.rect.top();
-        let bottom = origin.y + row.rect.bottom();
-        if top > body_clip.bottom() || bottom < body_clip.top() {
-            continue;
-        }
-        let regular = if let meter::Detection::Regular(m) = model {
-            Some(m)
-        } else {
-            None
+        let regular = match model {
+            meter::Detection::Regular(m) => Some(m),
+            _ => None,
         };
         let fit = match (regular, feet) {
             (Some(m), Some(_)) => Cow::Owned(meter::fit(line, m, feet)),
-            (Some(m), None) => {
-                Cow::Borrowed(line.candidates.iter().find(|f| f.meter == m).unwrap())
-            }
-            (None, _) => Cow::Borrowed(&line.candidates[0]),
+            (Some(m), None) => Cow::Borrowed(line.candidates.iter().find(|f| f.meter == m)?),
+            (None, _) => Cow::Borrowed(line.candidates.first()?),
         };
+        let text = galley.text();
         let label = caption(model, fit.feet);
-        let y = origin.y + baseline::row_y(row);
-        let label_x = if symbols {
-            origin.x + row.rect.right() + 16.0
-        } else {
-            left + count.max(stanza_width) as f32 * width + CAPTION_GAP
-        };
-        let caption = body.layout_no_wrap(label.clone(), FontId::proportional(12.0), colors.muted);
-        if symbols || caption_fits(ui, count.max(stanza_width), caption.size().x) {
-            let pos = pos2(label_x, y - baseline::ascent(&caption));
-            body.galley(pos, caption, colors.muted);
-        }
-        let mut hovered_col = None;
-        for c in first_col..end_col.min(count.max(stanza_width)) {
-            let foot_start =
-                regular.is_some_and(|m| c > 0 && c % m.period() == 0 && c < fit.feet * m.period());
-            let x = left + c as f32 * width;
-            let band = Rect::from_x_y_ranges(x + 1.0..=x + width - 1.0, top..=bottom);
-            let rect = if symbols {
-                Rect::from_min_size(pos2(x, top + 27.0), vec2(width, ROW)).shrink2(vec2(1.0, 1.5))
-            } else {
-                band
-            };
-            if c >= count {
-                // A shorter line leaves empty space without a warning or a click target.
-                bands.push(Shape::rect_filled(band, 0.0, colors.meter_gap));
+        let body = ui.painter();
+        let mut hit = None;
+        for (band, cells) in self.rows(count.max(bands.stanza_width)).enumerate() {
+            let y = origin.y + band as f32 * height;
+            if y + height / 2. < ui.clip_rect().top() {
                 continue;
             }
-            let strong = regular.is_some_and(|m| {
-                fit.expected
+            if y - height / 2. > ui.clip_rect().bottom() {
+                break;
+            }
+            let (first, end) = (cells.start, cells.end);
+            let mut hovered_col = None;
+            for c in first..end {
+                let slot = self.slot(c);
+                let point = pos2(origin.x + slot.center(), y);
+                let rect = if split {
+                    Rect::from_center_size(point, vec2(slot.span() - 2., height))
+                } else {
+                    Rect::from_center_size(point, vec2(slot.span() - 1., height - 2.))
+                };
+                if c >= count {
+                    bands.add(c, rect, colors.meter_gap);
+                    continue;
+                }
+                let expected = regular.is_some_and(|m| {
+                    fit.expected
+                        .get(c)
+                        .copied()
+                        .unwrap_or_else(|| m.strong(c, fit.feet))
+                });
+                let flexible = line.flexible(c);
+                let actual = fit
+                    .actual
                     .get(c)
                     .copied()
-                    .unwrap_or_else(|| m.strong(c, fit.feet))
-            });
-            let actual = fit
-                .actual
-                .get(c)
-                .copied()
-                .flatten()
-                .filter(|_| !fit.uncertain[c]);
-            let span = line.syllable_spans.get(c);
-            let (symbol, color, meaning) = match (span, actual, strong, regular) {
-                (None, _, true, _) => ("·", colors.accent, "Строка закончилась до сильной позиции"),
-                (None, _, _, _) => ("·", colors.muted, "За концом строки"),
-                (_, None, _, _) => ("?", colors.muted, "Ударение не определено"),
-                (_, Some(true), false, Some(_)) => {
-                    ("—", colors.extra, "Ударение на слабой позиции")
-                }
-                (_, Some(false), true, _) => ("∪", colors.accent, MISSED_BEAT),
-                (_, Some(true), _, _) => ("—", colors.beat, "Ударный слог"),
-                _ => ("∪", colors.ink, "Безударный слог"),
-            };
-            let response = ui.interact(
-                // Include the entire ring on the leading edge of a missed beat.
-                if !symbols && color == colors.accent {
-                    rect.with_min_x(x - 1.0)
-                } else {
-                    rect
-                }
-                .intersect(body_clip),
-                grid_id.with((line.index, c)),
-                if span.is_some() {
-                    egui::Sense::click()
-                } else {
-                    egui::Sense::hover()
-                },
-            );
-            let fill = if color == colors.extra {
-                colors.meter_extra
-            } else if color == colors.accent {
-                colors.meter_missed
-            } else if strong {
-                colors.meter_strong
-            } else {
-                colors.meter_weak
-            };
-            let marked = !symbols && (strong || color == colors.extra);
-            if symbols {
-                let fill = if response.hovered() {
-                    colors.meter_hover
-                } else {
-                    fill
+                    .flatten()
+                    .filter(|_| !fit.uncertain[c]);
+                let span = line.syllable_spans.get(c);
+                let (color, meaning) = match (span, actual, expected, regular) {
+                    (None, _, true, _) => (colors.accent, "Строка закончилась до сильной позиции"),
+                    (None, _, _, _) => (colors.muted, "За концом строки"),
+                    (_, _, _, _) if flexible => (
+                        colors.muted,
+                        "Односложное слово. Ударение зависит от чтения.",
+                    ),
+                    (_, None, _, _) => (colors.unresolved, "Ударение не определено"),
+                    (_, Some(true), false, Some(_)) => (colors.extra, "Ударение на слабой позиции"),
+                    (_, Some(false), true, _) => (colors.accent, MISSED_BEAT),
+                    (_, Some(true), _, _) => (colors.beat, "Ударный слог"),
+                    _ => (colors.muted, "Безударный слог"),
                 };
-                body.rect_filled(rect, 3.0, fill);
-                if strong {
-                    body.hline(
-                        rect.x_range().shrink(3.0),
-                        rect.top() + 1.0,
-                        Stroke::new(2.0_f32, colors.beat),
-                    );
-                }
-            } else {
-                let tint = if response.hovered() {
-                    hovered_col = Some(c);
-                    fill.lerp_to_gamma(colors.ink, 0.09)
-                } else {
-                    fill.lerp_to_gamma(colors.canvas, 0.1)
-                };
-                bands.push(Shape::rect_filled(band, 0.0, tint));
-                if marked {
-                    paint_marker(
-                        &body,
-                        rect.shrink2(vec2(0.0, 6.0)),
-                        if color == colors.muted {
-                            colors.beat
-                        } else {
-                            color
-                        },
-                        color == colors.accent,
-                    );
-                }
-            }
-            if foot_start && !marked {
-                let divider = if symbols {
-                    colors.muted
-                } else {
-                    colors.muted.gamma_multiply(0.4)
-                };
-                body.vline(
-                    rect.left() - 1.0,
-                    rect.y_range().shrink(2.0),
-                    Stroke::new(1.0_f32, divider),
+                let response = ui.interact(
+                    rect,
+                    grid_id.with((line.index, c)),
+                    if span.is_some() {
+                        egui::Sense::click()
+                    } else {
+                        egui::Sense::hover()
+                    },
                 );
-            }
-            let syllable = span.map_or("", |s| text[s.clone()].trim());
-            if span.is_some() {
-                response.widget_info(|| {
-                    egui::WidgetInfo::labeled(
-                        egui::WidgetType::Button,
-                        ui.is_enabled(),
-                        format!(
-                            "Строка {} · {label} · слог {} · {syllable} · {meaning}",
-                            line.index + 1,
-                            c + 1
-                        ),
-                    )
-                });
-                ui.ctx().accesskit_node_builder(response.id, |node| {
-                    node.set_description(CELL_KEYS);
-                });
-                if response.has_focus() {
+                if banded {
+                    let fill = if color == colors.extra {
+                        colors.meter_extra
+                    } else if color == colors.accent {
+                        colors.meter_missed
+                    } else if expected || (regular.is_none() && actual == Some(true)) {
+                        colors.meter_strong
+                    } else {
+                        colors.meter_weak
+                    };
+                    bands.add(c, rect, fill);
+                    if response.hovered() || response.has_focus() {
+                        bands.hovered = Some(c);
+                        hovered_col = Some(c);
+                    }
+                }
+                let syllable = span.map_or("", |s| text[s.clone()].trim());
+                if let Some(span) = span {
+                    let matches = search_match(galley, span, colors);
+                    if let Some(active) = matches {
+                        body.rect_filled(
+                            rect,
+                            4.,
+                            if active {
+                                colors.grid_match
+                            } else {
+                                colors.other_match
+                            },
+                        );
+                        if active {
+                            body.rect_stroke(
+                                rect,
+                                4.,
+                                Stroke::new(1.0_f32, colors.grid_match_edge),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                    } else if !banded && (response.hovered() || response.has_focus()) {
+                        hovered_col = Some(c);
+                        let fill = if color == colors.extra {
+                            colors.meter_extra
+                        } else if color == colors.accent {
+                            colors.meter_missed
+                        } else {
+                            colors.meter_hover
+                        };
+                        body.rect_filled(rect, 4., fill);
+                    }
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            ui.is_enabled(),
+                            format!(
+                                "Строка {} · {label} · слог {} · {syllable} · {meaning}",
+                                line.index + 1,
+                                c + 1
+                            ),
+                        )
+                    });
+                    ui.ctx().accesskit_node_builder(response.id, |node| {
+                        node.set_description(if flexible {
+                            "Enter — перейти к слогу в тексте."
+                        } else {
+                            CELL_KEYS
+                        })
+                    });
                     let target = Hit {
+                        cell: response.id,
+                        secondary: track.secondary,
                         line: line.index,
                         byte: line.vowels[c],
-                        inspect_stress: true,
+                        inspect_stress: response.secondary_clicked(),
                     };
-                    ui.data_mut(|data| data.insert_temp(response.id, target));
+                    if response.has_focus() {
+                        ui.data_mut(|d| {
+                            d.insert_temp(
+                                response.id,
+                                Hit {
+                                    inspect_stress: true,
+                                    ..target
+                                },
+                            )
+                        });
+                        body.rect_stroke(
+                            rect,
+                            4.,
+                            Stroke::new(1.5_f32, colors.ink),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    if response.clicked() || response.secondary_clicked() {
+                        hit = Some(target);
+                    }
+                }
+                if banded && response.hovered() {
                     body.rect_stroke(
                         rect,
-                        3.0,
-                        Stroke::new(1.5_f32, colors.ink),
+                        2.,
+                        Stroke::new(1.0_f32, colors.beat),
                         egui::StrokeKind::Inside,
                     );
                 }
-            }
-            if symbols || span.is_none() {
-                body.text(
-                    rect.center(),
-                    Align2::CENTER_CENTER,
-                    symbol,
-                    FontId::monospace(16.0),
-                    color,
-                );
-            } else {
-                let content = rect.shrink2(vec2(1.5, 0.0));
-                paint_syllable(
-                    &body.with_clip_rect(content),
-                    content,
-                    y,
-                    syllable,
-                    actual == Some(true),
-                    color,
-                );
-            }
-            if !symbols && actual.is_none() && span.is_some() {
-                body.text(
-                    rect.right_top() + vec2(-3.0, 1.0),
-                    Align2::RIGHT_TOP,
-                    "?",
-                    FontId::monospace(9.0),
-                    colors.muted,
-                );
-            }
-            let response = if span.is_some() {
-                response.on_hover_cursor(egui::CursorIcon::PointingHand)
-            } else {
-                response
-            };
-            let response = response.on_hover_ui(|ui| {
-                ui.label(format!(
-                    "Строка {} · {} · слог {}  {}",
-                    line.index + 1,
-                    label,
-                    c + 1,
-                    syllable
-                ));
-                ui.label(meaning);
-                if span.is_some() {
-                    ui.label("Щелчок — курсор в тексте · правый щелчок — ударение");
-                    ui.label(CELL_KEYS);
+                if span.is_none() {
+                    body.circle_filled(point, 1.6, color);
+                } else if self.tools.view == MeterView::Scheme {
+                    beat(
+                        body,
+                        point,
+                        if flexible { Some(expected) } else { actual },
+                        color,
+                    );
+                } else {
+                    let show_marks = self.tools.stress;
+                    let token = track.stress.filter(|_| show_marks).and_then(|analysis| {
+                        let byte = line.vowels[c];
+                        let i = analysis.tokens.partition_point(|t| t.span.end <= byte);
+                        analysis
+                            .tokens
+                            .get(i)
+                            .filter(|t| t.span.contains(&byte) && t.vowels.len() > 1)
+                    });
+                    let accent = (actual == Some(true)).then(|| match token.map(|t| t.source) {
+                        Some(stress::Source::Manual) => Stroke::new(1.8_f32, colors.manual),
+                        Some(_) => Stroke::new(1.8_f32, colors.accent),
+                        None => Stroke::new(1.3_f32, color),
+                    });
+                    let mut mark = paint_syllable(
+                        &body.with_clip_rect(rect),
+                        rect,
+                        y + 5.,
+                        syllable,
+                        accent,
+                        if color == colors.muted || (banded && color == colors.unresolved) {
+                            colors.ink
+                        } else {
+                            color
+                        },
+                    );
+                    if actual.is_none() && !flexible {
+                        mark = body
+                            .text(
+                                rect.right_top() + vec2(-2., 0.),
+                                Align2::RIGHT_TOP,
+                                "?",
+                                FontId::proportional(if show_marks { 12. } else { 10. }),
+                                color,
+                            )
+                            .expand(3.);
+                    }
+                    if token
+                        .is_some_and(|t| t.source == stress::Source::Manual && t.selected.is_none())
+                    {
+                        body.hline(
+                            rect.x_range().shrink(6.),
+                            y + 11.,
+                            Stroke::new(1.5_f32, colors.manual),
+                        );
+                        mark =
+                            Rect::from_center_size(point + vec2(0., 11.), vec2(rect.width(), 10.));
+                    }
+                    if token.is_some()
+                        && response.clicked()
+                        && response
+                            .interact_pointer_pos()
+                            .is_some_and(|p| mark.contains(p))
+                    {
+                        if let Some(target) = hit.as_mut() {
+                            target.inspect_stress = true;
+                        }
+                    }
                 }
-            });
-            if span.is_some() && (response.clicked() || response.secondary_clicked()) {
-                hit = Some(Hit {
-                    line: line.index,
-                    byte: line.vowels[c],
-                    inspect_stress: response.secondary_clicked(),
+                let missed = expected && (actual == Some(false) || span.is_none());
+                if banded {
+                    let strong = expected || (regular.is_none() && actual == Some(true));
+                    if strong || color == colors.extra {
+                        let x = rect.left() + 1.;
+                        let marker = if missed {
+                            colors.accent
+                        } else if strong {
+                            colors.beat
+                        } else {
+                            colors.extra
+                        };
+                        if missed {
+                            body.circle_stroke(
+                                pos2(x + 3., rect.top() + 6.),
+                                2.5,
+                                Stroke::new(1.4_f32, marker),
+                            );
+                        } else {
+                            body.vline(x, rect.y_range().shrink(9.), Stroke::new(2.0_f32, marker));
+                        }
+                    }
+                } else if missed {
+                    body.circle_stroke(
+                        point + vec2(0., if split { -13. } else { -10. }),
+                        2.,
+                        Stroke::new(1.2_f32, color),
+                    );
+                } else if regular.is_some() && !expected && actual == Some(true) {
+                    let offset = if split {
+                        vec2(-8., -13.)
+                    } else {
+                        vec2(0., -10.)
+                    };
+                    body.circle_filled(point + offset, 2., color);
+                }
+                let response = if span.is_some() {
+                    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+                } else {
+                    response
+                };
+                response.on_hover_ui(|ui| {
+                    ui.label(format!(
+                        "Строка {} · {} · слог {}  {}",
+                        line.index + 1,
+                        label,
+                        c + 1,
+                        syllable
+                    ));
+                    ui.label(meaning);
+                    if span.is_some() {
+                        ui.label("Щелчок или Enter — перейти к слогу");
+                        if !flexible {
+                            ui.label("Правый щелчок или Ctrl+Enter — ударение");
+                        }
+                    }
                 });
             }
-        }
-        if !symbols {
-            // The gap between strokes marks the word break without shifting any column.
-            let inset = width * 0.25;
-            for word in line.word_columns(first_col..end_col) {
-                let hovered = hovered_col.is_some_and(|c| word.contains(&c));
-                if word.len() == 1 && !hovered {
-                    continue;
+            if split {
+                for word in line.word_columns(first..end) {
+                    let hovered = hovered_col.is_some_and(|c| word.contains(&c));
+                    if word.len() == 1 && !hovered {
+                        continue;
+                    }
+                    let left = origin.x + self.slot(word.start.max(first)).min + 6.;
+                    let right = origin.x + self.slot(word.end.min(end) - 1).max - 6.;
+                    body.hline(
+                        left..=right,
+                        y + 14.,
+                        Stroke::new(
+                            1.3_f32,
+                            if hovered {
+                                colors.ink
+                            } else {
+                                colors.rhyme_line
+                            },
+                        ),
+                    );
                 }
-                let start = left + word.start as f32 * width + inset;
-                let end = left + word.end as f32 * width - inset;
-                let color = if hovered {
-                    colors.ink
-                } else {
-                    colors.muted.gamma_multiply(0.72)
-                };
-                body.hline(start..=end, bottom - 4.0, Stroke::new(1.5_f32, color));
             }
         }
-    }
-    if let View::Syllables(background) = view {
-        body.set(background, Shape::Vec(bands));
-    }
-    ui.expand_to_include_rect(Rect::from_min_max(origin, pos2(right, origin.y)));
-    hit
-}
-
-pub(super) fn compact_caption(
-    slot: &mut egui::Ui,
-    grid: &egui::Ui,
-    analysis: &meter::Analysis,
-    overrides: &[meter::Override],
-    current: Option<usize>,
-) {
-    let colors = palette(slot);
-    // Decide at the grid's clip width: the legend itself is wider than the scroll area.
-    if let Some(summary) = hidden_caption(grid, analysis, overrides, current) {
-        slot.label(RichText::new(summary).size(12.0).color(colors.muted));
+        hit
     }
 }
 
-fn hidden_caption(
-    ui: &egui::Ui,
-    analysis: &meter::Analysis,
-    overrides: &[meter::Override],
-    current: Option<usize>,
-) -> Option<String> {
-    let colors = palette(ui);
-    let selected = focused_cell(ui.ctx())
-        .map(|hit| hit.line)
-        .or(current)
-        .unwrap_or(0);
-    let selected = selected.min(analysis.lines.last()?.index);
-    let (line, stanza_width) = rows(analysis, false).find(|(line, _)| line.index >= selected)?;
-    let (model, feet) = analysis.row_model(line, overrides);
-    let cols = columns(line, model, feet).max(stanza_width);
-    let count = match model {
-        meter::Detection::Regular(m) => feet.or_else(|| {
-            line.candidates
-                .iter()
-                .find(|fit| fit.meter == m)
-                .map(|fit| fit.feet)
-        })?,
-        _ => 0,
-    };
-    let label = caption(model, count);
-    let galley =
-        ui.painter()
-            .layout_no_wrap(label.clone(), FontId::proportional(12.0), colors.muted);
-    (!caption_fits(ui, cols, galley.size().x))
-        .then(|| format!("Строка {} · {label}", line.index + 1))
+fn search_match(
+    galley: &egui::Galley,
+    span: &std::ops::Range<usize>,
+    colors: &super::Palette,
+) -> Option<bool> {
+    let sections = &galley.job.sections;
+    let start = sections.partition_point(|part| part.byte_range.end <= span.start);
+    sections[start..]
+        .iter()
+        .take_while(|part| part.byte_range.start < span.end)
+        .filter_map(|part| {
+            let fill = part.format.background;
+            (fill == colors.active_match || fill == colors.other_match)
+                .then_some(fill == colors.active_match)
+        })
+        .max()
 }
 
-pub(super) fn legend(ui: &mut egui::Ui, symbols: bool) -> Option<egui::Ui> {
-    let colors = palette(ui);
-    ui.horizontal_wrapped(|ui| {
-        if !symbols {
-            ui.spacing_mut().item_spacing.x = 13.0;
+pub(super) fn beat(p: &egui::Painter, at: egui::Pos2, actual: Option<bool>, color: Color32) {
+    match actual {
+        Some(true) => {
+            p.line_segment(
+                [at - vec2(7., 0.), at + vec2(7., 0.)],
+                Stroke::new(2.8_f32, color),
+            );
         }
-        for (label, color) in [
-            ("Сильная позиция", colors.beat),
-            ("Ударение вне схемы", colors.extra),
-            ("Пропуск", colors.accent),
-            ("?  Неизвестно", colors.muted),
-        ] {
-            // A swatch and its caption must wrap as a unit with wider UI fonts.
-            let galley =
-                ui.painter()
-                    .layout_no_wrap(label.into(), FontId::proportional(12.0), colors.ink);
-            let item = ui.allocate_ui_with_layout(
-                galley.size() + vec2(12.0, 0.0),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    let size = if symbols {
-                        vec2(8.0, 4.0)
-                    } else {
-                        vec2(8.0, 13.0)
-                    };
-                    let (swatch, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-                    if !symbols && color == colors.accent {
-                        ui.painter().circle_stroke(
-                            swatch.center(),
-                            3.0,
-                            Stroke::new(1.5_f32, color),
-                        );
-                    } else {
-                        let swatch = if symbols {
-                            swatch
-                        } else {
-                            swatch.shrink2(vec2(2.0, 0.0))
-                        };
-                        ui.painter().rect_filled(swatch, 1.0, color);
-                    }
-                    ui.label(galley);
+        Some(false) => {
+            p.add(egui::epaint::CubicBezierShape::from_points_stroke(
+                [
+                    at + vec2(-6., -4.),
+                    at + vec2(-6., 7.),
+                    at + vec2(6., 7.),
+                    at + vec2(6., -4.),
+                ],
+                false,
+                Color32::TRANSPARENT,
+                Stroke::new(1.4_f32, color),
+            ));
+        }
+        None => {
+            p.text(
+                at,
+                Align2::CENTER_CENTER,
+                "?",
+                FontId::proportional(15.),
+                color,
+            );
+        }
+    }
+}
+
+impl PoetApp {
+    fn meter_caption(&self) -> Option<String> {
+        let analysis = self.active_meter()?;
+        let index = self.meter_line.unwrap_or(0);
+        let verse = analysis
+            .lines
+            .iter()
+            .find(|l| l.index >= index)
+            .or_else(|| analysis.lines.last())?;
+        let (model, feet) = analysis.row_model(verse, self.active_overrides());
+        Some(match model {
+            meter::Detection::Regular(m) => caption(
+                model,
+                feet.unwrap_or_else(|| {
+                    verse
+                        .candidates
+                        .iter()
+                        .find(|f| f.meter == m)
+                        .map_or(0, |f| f.feet)
+                }),
+            ),
+            meter::Detection::Mixed => "Смешанный".into(),
+            meter::Detection::Insufficient => "Мало данных".into(),
+            meter::Detection::Ambiguous => "Неоднозначно".into(),
+        })
+    }
+
+    pub(super) fn analysis_width(&self, ui: &egui::Ui) -> f32 {
+        let mut width = 0.;
+        if self.editor_tab == super::EditorTab::Cover {
+            width += self.cover_controls_width(ui);
+        }
+        if self.tools.meter {
+            // Keep the model caption and the mode buttons steady while analyzing.
+            width += 175.;
+            width += chrome::button_width(ui, "Настройки размера");
+            width += VIEWS
+                .iter()
+                .map(|(_, name, _)| chrome::button_width(ui, name))
+                .sum::<f32>();
+        }
+        width
+    }
+
+    pub(super) fn analysis_controls(&mut self, ui: &mut egui::Ui, column: Rect) {
+        let cover = self.editor_tab == super::EditorTab::Cover;
+        let mut extra_row = cover;
+        if self.tools.meter {
+            let width = ui.available_width();
+            let short = column.width() < 560.;
+            let colors = palette(ui);
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            let pad = ui.spacing().button_padding;
+            let room = column.width() - super::LINE_NUMBER_GUTTER - pad.x - 12.;
+            // Keep all three buttons in place when changing the presentation.
+            let lane = Lane::solo(
+                room,
+                1,
+                AnalysisOptions {
+                    view: MeterView::Scheme,
+                    ..self.tools
                 },
             );
-            if color == colors.accent {
-                item.response
-                    .on_hover_text("Пропуск ударения на сильной позиции. В стихах это допустимо.");
-            }
-        }
-    });
-    // Use the existing space above the poem. Switching between short
-    // and long lines must never move the editor under the mouse.
-    (!symbols).then(|| {
-        let bounds = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 16.0));
-        ui.new_child(egui::UiBuilder::new().max_rect(bounds))
-    })
-}
+            baseline::controls(ui, false, |ui| {
+                if short {
+                    ui.spacing_mut().item_spacing.x = 4.;
+                    ui.spacing_mut().button_padding.x = 5.;
+                }
+                let settings = if short {
+                    "Настройки"
+                } else {
+                    "Настройки размера"
+                };
+                let modes = VIEWS
+                    .iter()
+                    .map(|(_, name, _)| chrome::button_width(ui, name))
+                    .sum::<f32>();
+                let required = modes + chrome::button_width(ui, settings);
+                if cover && width >= self.cover_controls_width(ui) + required + 175. {
+                    extra_row = false;
+                    chrome::quiet_buttons(ui);
+                    self.cover_controls(ui);
+                    ui.add_space((ui.available_width() - required - 135.).max(8.));
+                }
+                if let Some(label) = self.meter_caption() {
+                    let caption = RichText::new(&label).size(13.).color(colors.muted);
+                    let w = ui
+                        .painter()
+                        .layout_no_wrap(label, FontId::proportional(13.), colors.muted)
+                        .size()
+                        .x;
+                    if ui.available_width() >= required + w + 12. {
+                        baseline::label(ui, caption, font.clone()).on_hover_text(
+                            "Размер текущей строки. Настройте модель для строки или всей секции.",
+                        );
+                    }
+                } else if self.stress_loading && ui.available_width() > required + 34. {
+                    ui.spinner();
+                }
+                chrome::quiet_buttons(ui);
+                ui.menu_button(settings, |ui| {
+                    ui.spacing_mut().button_padding = pad;
+                    self.meter_panel(ui);
+                })
+                .response
+                .on_hover_text("Настройки размера");
 
+                let mut left = ui.max_rect().right() - modes;
+                if !cover && lane.beside {
+                    let origin = column.left() + super::LINE_NUMBER_GUTTER;
+                    left = left.min(origin + lane.x + 5.);
+                    if let Some(x) = lane.count_x.filter(|_| !self.tools.syllable_rows()) {
+                        let x = origin + x;
+                        if x - 25. >= ui.cursor().left() && x + 21. <= left {
+                            ui.painter().text(
+                                pos2(x, ui.cursor().center().y),
+                                Align2::CENTER_CENTER,
+                                "Слоги",
+                                FontId::proportional(12.),
+                                colors.muted,
+                            );
+                        }
+                    }
+                }
+                ui.add_space((left - ui.cursor().left()).max(0.));
+                for (view, text, hint) in VIEWS {
+                    let selected = self.tools.view == view;
+                    let color = if selected { colors.ink } else { colors.muted };
+                    let mut button = egui::Button::new(RichText::new(text).color(color))
+                        .selected(selected)
+                        .corner_radius(5.);
+                    if selected {
+                        button = button
+                            .fill(colors.panel)
+                            .stroke(Stroke::new(1.0_f32, colors.rule));
+                    }
+                    let response = ui.add(button).on_hover_text(hint);
+                    if response.clicked() {
+                        self.tools.view = view;
+                        self.focus_mode.reveal_caret = true;
+                        self.save_layout();
+                        self.resume_typing(ui.ctx(), &response);
+                    }
+                }
+            });
+        }
+        if extra_row {
+            baseline::controls(ui, true, |ui| {
+                super::chrome::quiet_buttons(ui);
+                self.cover_controls(ui);
+            });
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -672,6 +1110,124 @@ mod tests {
         ctx
     }
 
+    fn track<'a>(
+        lines: &'a [core::LineInfo],
+        meter: Option<&'a meter::Analysis>,
+        overrides: &'a [meter::Override],
+    ) -> Track<'a> {
+        Track {
+            lines,
+            secondary: false,
+            meter,
+            overrides,
+            stress: None,
+            numbers: false,
+        }
+    }
+
+    #[test]
+    fn columns_preserve_glyphs_and_wrap_at_the_same_vowels_before_and_after_analysis() {
+        let text = "[Куплет]\n  «Луна́, ещё луна́!»  \n\nДо реки\nAfter midnight\n";
+        let lines = core::parse_lines(text);
+        let analysis = meter::analyze(text, &stress::analyze(text, &[], None));
+        let ctx = test_context();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut job = super::super::layout_poem(text, None, true);
+                job.wrap.max_width = 128.;
+                super::super::compact_written_accents(&mut job);
+                let source = super::super::hanging::layout(ui, job);
+                let lane = Lane::below(
+                    128.,
+                    6,
+                    AnalysisOptions {
+                        view: MeterView::Columns,
+                        ..AnalysisOptions::new_document()
+                    },
+                );
+                assert_eq!(lane.per_row, 3);
+                let before = lane.space(ui, source.clone(), &track(&lines, None, &[]));
+                let after = lane.space(ui, source, &track(&lines, Some(&analysis), &[]));
+                for galley in [&before, &after] {
+                    let mut raw = String::new();
+                    for row in &galley.rows {
+                        raw.extend(row.glyphs.iter().map(|g| g.chr));
+                        if row.ends_with_newline {
+                            raw.push('\n');
+                        }
+                    }
+                    assert_eq!(raw, text);
+                    assert_eq!(galley.text(), text);
+                    for verse in &analysis.lines {
+                        let mut y = 0.;
+                        for (i, byte) in verse.vowels.iter().enumerate() {
+                            let char_id = core::byte_to_char(text, *byte);
+                            let caret = galley.pos_from_ccursor(egui::text::CCursor::new(char_id));
+                            let left = lane.step * (i % 3) as f32;
+                            if i == 0 {
+                                y = caret.top();
+                            }
+                            assert_eq!(caret.top(), y + (i / 3) as f32 * columns::HEIGHT);
+                            assert!(
+                                (left..left + lane.step).contains(&caret.left()),
+                                "{i}: {caret:?}"
+                            );
+                        }
+                    }
+                }
+                for i in 0..=text.chars().count() {
+                    let cc = egui::text::CCursor::new(i);
+                    assert_eq!(before.pos_from_ccursor(cc), after.pos_from_ccursor(cc));
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn syllable_views_keep_the_same_verse_metrics_before_and_after_analysis() {
+        let text = "До реки";
+        let lines = core::parse_lines(text);
+        let analysis = meter::analyze(text, &stress::analyze(text, &[], None));
+        let ctx = test_context();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let job = super::super::layout_poem(text, None, true);
+                let source = super::super::hanging::layout(ui, job);
+                for meter in [None, Some(&analysis)] {
+                    for view in [MeterView::Columns, MeterView::Syllables, MeterView::Columns] {
+                        let mut lane = lane(false);
+                        lane.tools.view = view;
+                        let g = lane.space(ui, source.clone(), &track(&lines, meter, &[]));
+                        let expected =
+                            ui.painter()
+                                .layout_no_wrap("До".into(), verse_font(), palette(ui).ink);
+                        let first = &g.rows[0].glyphs[0];
+                        assert_eq!(
+                            first.advance_width,
+                            expected.rows[0].glyphs[0].advance_width
+                        );
+                        assert_eq!(first.pos.x, (lane.step - expected.size().x) * 0.5);
+                    }
+                }
+            });
+        });
+    }
+
+    fn lane(symbols: bool) -> Lane {
+        Lane::below(
+            480.,
+            8,
+            AnalysisOptions {
+                view: if symbols {
+                    MeterView::Scheme
+                } else {
+                    MeterView::Syllables
+                },
+                ..AnalysisOptions::new_document()
+            },
+        )
+    }
+
     fn layout(
         ui: &egui::Ui,
         text: &str,
@@ -679,12 +1235,34 @@ mod tests {
         symbols: bool,
     ) -> Arc<egui::Galley> {
         let mut job = super::super::layout_poem(text, None, true);
+        job.wrap.max_width = 480.;
         super::super::compact_written_accents(&mut job);
-        if symbols {
-            super::super::hanging::layout(ui, job)
-        } else {
-            layout_syllables(ui, job, analysis)
-        }
+        let source = super::super::hanging::layout(ui, job);
+        lane(symbols).space(ui, source, &track(&core::parse_lines(text), analysis, &[]))
+    }
+
+    fn draw_track(
+        ui: &mut egui::Ui,
+        text: &str,
+        analysis: &meter::Analysis,
+        overrides: &[meter::Override],
+        symbols: bool,
+    ) -> egui::Id {
+        let mut view = Overlay::begin(ui, None, false);
+        let mut value = text.to_owned();
+        let mut layouter =
+            |ui: &egui::Ui, value: &str, _: f32| layout(ui, value, Some(analysis), symbols);
+        let output = super::super::multiline_input(ui, &mut value)
+            .frame(false)
+            .layouter(&mut layouter)
+            .show(ui);
+        view.show(
+            ui,
+            &output,
+            &track(&core::parse_lines(text), Some(analysis), overrides),
+            &lane(symbols),
+        );
+        output.response.id.with("inline_meter")
     }
 
     #[test]
@@ -696,7 +1274,6 @@ mod tests {
 
         let text = "Ветром\nВетром";
         for light in [false, true] {
-            let analysis = meter::analyze(text, &stress::analyze(text, &[], None));
             let ctx = test_context();
             crate::ui::theme::apply(&ctx, light);
             let colors = crate::ui::colors_for(&ctx);
@@ -708,24 +1285,24 @@ mod tests {
                         ("Ветром", colors.active_match),
                     ] {
                         let format = egui::TextFormat {
-                            line_height: Some(VERSE_HEIGHT),
+                            line_height: Some(38.),
                             background,
                             color: colors.match_text,
                             ..Default::default()
                         };
                         job.append(word, 0.0, format);
                     }
-                    let grid = layout_syllables(ui, job, Some(&analysis));
+                    let grid = ui.fonts(|f| f.layout_job(job));
                     for (i, fill) in [colors.other_match, colors.grid_match]
                         .into_iter()
                         .enumerate()
                     {
-                        let vertices = &grid.rows[i].visuals.mesh.vertices;
-                        assert!(vertices.iter().any(|v| v.color == fill));
-                        assert_eq!(
-                            vertices.iter().any(|v| v.color == colors.grid_match_edge),
-                            i == 1
-                        );
+                        let span = if i == 0 {
+                            0.."Вет".len()
+                        } else {
+                            text.rfind("Вет").unwrap()..text.len()
+                        };
+                        assert_eq!(search_match(&grid, &span, colors), Some(i == 1));
                         for color in [
                             colors.beat,
                             colors.extra,
@@ -745,82 +1322,6 @@ mod tests {
     }
 
     #[test]
-    fn compact_caption_tracks_the_line_without_moving_the_poem() {
-        let text = "Луна́ луна́ луна́ луна́ луна́ луна́\nЛуна́\n\nЛуна́";
-        let analysis = meter::analyze(text, &stress::analyze(text, &[], None));
-        let overrides = [meter::Override {
-            scope: meter::Scope::Section,
-            start: 0,
-            guard: None,
-            choice: meter::Choice::Regular(meter::Meter::Iamb),
-            feet: Some(2),
-        }];
-        for scale in [1.0, 1.25, 1.5] {
-            let ctx = test_context();
-            ctx.set_pixels_per_point(scale);
-            let _ = ctx.run(Default::default(), |_| {});
-            let mut narrow_top = None;
-            for (width, line, symbols, compact) in [
-                (386., 1, false, true), // a short line in a wide stanza
-                (386., 3, false, false),
-                (386., 0, false, true),
-                (1040., 1, false, false),
-                (386., 1, true, false),
-            ] {
-                let input = egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 520.))),
-                    ..Default::default()
-                };
-                let mut top = 0.;
-                let output = ctx.run(input, |ctx| {
-                    egui::CentralPanel::default()
-                        .frame(egui::Frame::NONE)
-                        .show(ctx, |ui| {
-                            if let Some(mut slot) = legend(ui, symbols) {
-                                compact_caption(&mut slot, ui, &analysis, &overrides, Some(line));
-                            }
-                            ui.add_space(16.);
-                            top = ui.cursor().top();
-                            let view = View::begin(ui, symbols);
-                            let galley = layout(ui, text, Some(&analysis), symbols);
-                            show(
-                                ui,
-                                &galley,
-                                pos2(30., top),
-                                text,
-                                &analysis,
-                                &overrides,
-                                view,
-                            );
-                        });
-                });
-                if width < 400. && !symbols {
-                    assert_eq!(top, *narrow_top.get_or_insert(top));
-                }
-                let expected = format!("Строка {} · Ямб · 2", line + 1);
-                let mut summaries = 0;
-                let mut captions = 0;
-                for shape in output.shapes {
-                    if let Shape::Text(t) = shape.shape {
-                        if t.galley.text().starts_with("Строка ") {
-                            assert_eq!(t.galley.text(), expected);
-                            let rect = Rect::from_min_size(t.pos, t.galley.size());
-                            assert!(
-                                shape.clip_rect.contains_rect(rect) && rect.bottom() <= top + 0.5
-                            );
-                            summaries += 1;
-                        } else if t.galley.text() == "Ямб · 2" {
-                            captions += 1;
-                        }
-                    }
-                }
-                assert_eq!(summaries, usize::from(compact), "{scale} {line}");
-                assert_eq!(captions, if width < 400. && !symbols { 1 } else { 3 });
-            }
-        }
-    }
-
-    #[test]
     fn keyboard_target_follows_cell_focus_in_both_views() {
         let text = "[Куплет]\nМоя луна";
         let analysis = meter::analyze(text, &stress::analyze(text, &[], None));
@@ -830,9 +1331,7 @@ mod tests {
             let draw = || {
                 ctx.run(Default::default(), |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        let view = View::begin(ui, symbols);
-                        let galley = layout(ui, text, Some(&analysis), symbols);
-                        show(ui, &galley, pos2(30., 24.), text, &analysis, &[], view);
+                        draw_track(ui, text, &analysis, &[], symbols);
                     });
                 })
             };
@@ -867,10 +1366,7 @@ mod tests {
             }
             let output = ctx.run(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let galley = layout(ui, text, Some(&analysis), false);
-                    let view = View::begin(ui, false);
-                    show(ui, &galley, pos2(24.0, 24.0), text, &analysis, &[], view);
-                    let grid = ui.make_persistent_id("inline_meter");
+                    let grid = draw_track(ui, text, &analysis, &[], false);
                     cells = (0..6usize)
                         .map(|c| {
                             ctx.read_response(grid.with((0usize, c)))
@@ -906,7 +1402,7 @@ mod tests {
     }
 
     #[test]
-    fn only_analyzed_verses_are_replaced_and_carets_track_the_cells() {
+    fn analysis_never_replaces_text_or_moves_the_caret_out_of_its_glyph() {
         let text = "[Куплет]\n«Моя́ луна́»\n\n---\nИ в шу́тку…";
         let analysis = meter::analyze(text, &stress::analyze(text, &[], None));
         let ctx = test_context();
@@ -921,17 +1417,22 @@ mod tests {
                 assert!(!compact.rows[3].visuals.glyph_vertex_range.is_empty());
                 for line in &analysis.lines {
                     let i = line.index;
+                    // The classified syllable painter draws the verse once. The editor
+                    // retains all its logical glyphs for selection and hit testing.
                     assert!(compact.rows[i].visuals.glyph_vertex_range.is_empty());
+                    assert_eq!(compact.rows[i].glyphs.len(), scheme.rows[i].glyphs.len());
                     assert!(!pending.rows[i].visuals.glyph_vertex_range.is_empty());
                     assert!(!scheme.rows[i].visuals.glyph_vertex_range.is_empty());
-                    assert_eq!(compact.rows[i].height(), SYLLABLE_HEIGHT);
-                    assert_eq!(pending.rows[i].height(), SYLLABLE_HEIGHT);
-                    assert_eq!(scheme.rows[i].height(), VERSE_HEIGHT);
-                    for (c, &byte) in line.vowels.iter().enumerate() {
+                    assert_eq!(pending.rows[i].rect, compact.rows[i].rect);
+                    assert_eq!(compact.rows[i].rect.height(), columns::HEIGHT);
+                    assert!(scheme.rows[i].rect.top() >= compact.rows[i].rect.top());
+                    for &byte in &line.vowels {
                         let at = crate::core::byte_to_char(text, byte);
                         let cursor = compact.pos_from_ccursor(egui::text::CCursor::new(at));
-                        let left = column_width(ui) * c as f32;
-                        assert!((left..left + column_width(ui)).contains(&cursor.left()));
+                        assert_eq!(
+                            cursor,
+                            pending.pos_from_ccursor(egui::text::CCursor::new(at))
+                        );
                         assert_eq!(
                             compact
                                 .cursor_from_pos(cursor.center().to_vec2())
@@ -946,7 +1447,58 @@ mod tests {
     }
 
     #[test]
-    fn bands_join_adjacent_lines_and_only_mark_expected_gaps() {
+    fn forced_feet_wrap_inside_both_margins_and_columns() {
+        let text = "Луна́";
+        let lines = core::parse_lines(text);
+        let analysis = meter::analyze(text, &stress::analyze(text, &[], None));
+        let overrides = [meter::Override {
+            scope: meter::Scope::Section,
+            start: 0,
+            guard: None,
+            choice: meter::Choice::Regular(meter::Meter::Iamb),
+            feet: Some(9),
+        }];
+        let track = track(&lines, Some(&analysis), &overrides);
+        let ctx = test_context();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut job = super::super::layout_poem(text, None, true);
+                super::super::compact_written_accents(&mut job);
+                let source = super::super::hanging::layout(ui, job);
+                for view in [MeterView::Scheme, MeterView::Syllables, MeterView::Columns] {
+                    let tools = AnalysisOptions {
+                        view,
+                        ..AnalysisOptions::new_document()
+                    };
+                    for width in [109., 151.25, 305., 480., 648.] {
+                        for (lane, total) in [
+                            (Lane::below(width, 2, tools), width),
+                            (Lane::solo(width + 500., 2, tools), width + 500.),
+                        ] {
+                            let room = if lane.beside {
+                                total - lane.x
+                            } else {
+                                lane.text_width
+                            };
+                            assert!(lane.step * lane.per_row as f32 <= room + 0.001);
+                            let layout = lane.space(ui, source.clone(), &track);
+                            let rows = 18_usize.div_ceil(lane.per_row);
+                            let expected_height = if tools.syllable_rows() {
+                                columns::HEIGHT * rows as f32
+                            } else {
+                                layout.rows[0].rect.height()
+                                    + BAND * (rows - usize::from(lane.beside)) as f32
+                            };
+                            assert_eq!(layout.rect.height(), expected_height);
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn only_forced_models_extend_the_row_and_only_missed_beats_get_rings() {
         let text = "Луна́ луна́\nЛуна́\n\nМа́ма\n[Припев]\nЛуна́";
         let analysis = meter::analyze(text, &stress::analyze(text, &[], None));
         let iamb = meter::Override {
@@ -966,42 +1518,11 @@ mod tests {
         let ctx = test_context();
         let output = ctx.run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let galley = layout(ui, text, Some(&analysis), false);
-                let view = View::begin(ui, false);
-                show(
-                    ui,
-                    &galley,
-                    pos2(24.0, 24.0),
-                    text,
-                    &analysis,
-                    &overrides,
-                    view,
-                );
-                let grid = ui.make_persistent_id("inline_meter");
+                let grid = draw_track(ui, text, &analysis, &overrides, false);
                 assert!(ctx.read_response(grid.with((1usize, 3usize))).is_none());
                 assert!(ctx.read_response(grid.with((5usize, 3usize))).is_some());
             });
         });
-        let bands: Vec<_> = output
-            .shapes
-            .iter()
-            .filter_map(|s| match &s.shape {
-                Shape::Vec(shapes) => Some(shapes),
-                _ => None,
-            })
-            .flatten()
-            .filter_map(|s| match s {
-                Shape::Rect(r) => Some(r.rect),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(bands.len(), 4 + 4 + 2 + 4);
-        for col in 0..4 {
-            assert_eq!(bands[col].x_range(), bands[col + 4].x_range());
-            assert_eq!(bands[col].bottom(), bands[col + 4].top());
-        }
-        assert!(bands[7].bottom() < bands[8].top());
-        assert!(bands[9].bottom() < bands[10].top());
         // One unstressed beat in “Ма́ма” and one beyond the forced two-foot line.
         let gaps = output
             .shapes
@@ -1052,27 +1573,24 @@ mod tests {
                         let mut layouter = |ui: &egui::Ui, value: &str, _: f32| {
                             layout(ui, value, (value == original).then_some(&analysis), symbols)
                         };
-                        let view = View::begin(ui, symbols);
+                        let mut view = Overlay::begin(ui, None, false);
                         let edit = super::super::multiline_input(ui, &mut text)
                             .id(id)
                             .layouter(&mut layouter)
                             .show(ui);
                         if !edit.response.changed() {
-                            if let Some(hit) = show(
+                            view.show(
                                 ui,
-                                &edit.galley,
-                                edit.galley_pos,
-                                &text,
-                                &analysis,
-                                &[],
-                                view,
-                            ) {
+                                &edit,
+                                &track(&core::parse_lines(&text), Some(&analysis), &[]),
+                                &lane(symbols),
+                            );
+                            if let Some(hit) = view.hit {
                                 assert_eq!(hit.inspect_stress, secondary);
                                 clicked = Some(hit.byte);
                                 cursor = clicked;
                             }
-                            let cell_id =
-                                ui.make_persistent_id("inline_meter").with((1usize, 2usize));
+                            let cell_id = cell_id(ctx, 1, 2);
                             cell = ctx.read_response(cell_id).unwrap().rect.center();
                         }
                     });

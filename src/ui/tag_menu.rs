@@ -338,6 +338,9 @@ pub(super) fn show(
                                 } else {
                                     format!("[{label}]")
                                 };
+                                // A vertically constrained menu can overlap its own anchor.
+                                // Close explicitly so it cannot intercept the next editor click.
+                                ctx.memory_mut(|m| m.close_popup());
                                 select(ctx, id, start, replacement.chars().count());
                                 *change = Some(Change {
                                     editor: id,

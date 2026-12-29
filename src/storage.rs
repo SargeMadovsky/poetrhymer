@@ -160,6 +160,86 @@ impl FontPreferences {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "SavedMeterView", into = "SavedMeterView")]
+pub enum MeterView {
+    #[default]
+    Scheme,
+    Syllables,
+    Columns,
+}
+
+// The old symbols flag is also understood by builds without column view.
+#[derive(Serialize, Deserialize)]
+struct SavedMeterView {
+    symbols: Option<bool>,
+    #[serde(default)]
+    syllable_columns: bool,
+}
+
+impl From<SavedMeterView> for MeterView {
+    fn from(saved: SavedMeterView) -> Self {
+        if saved.syllable_columns {
+            Self::Columns
+        } else if saved.symbols == Some(false) {
+            Self::Syllables
+        } else {
+            Self::Scheme
+        }
+    }
+}
+
+impl From<MeterView> for SavedMeterView {
+    fn from(view: MeterView) -> Self {
+        Self {
+            symbols: Some(view == MeterView::Scheme),
+            syllable_columns: view == MeterView::Columns,
+        }
+    }
+}
+
+// Keep the two legacy session keys readable by earlier releases as well.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnalysisOptions {
+    #[serde(rename = "stress_mode")]
+    pub stress: bool,
+    #[serde(rename = "meter_mode")]
+    pub meter: bool,
+    pub syllables: bool,
+    #[serde(flatten)]
+    pub view: MeterView,
+}
+
+impl Default for AnalysisOptions {
+    fn default() -> Self {
+        Self {
+            stress: false,
+            meter: false,
+            syllables: true,
+            view: MeterView::Scheme,
+        }
+    }
+}
+
+impl AnalysisOptions {
+    /// The text editor itself is split into syllables in both word views.
+    pub fn syllable_rows(self) -> bool {
+        self.meter && matches!(self.view, MeterView::Syllables | MeterView::Columns)
+    }
+
+    pub fn columns(self) -> bool {
+        self.meter && self.view == MeterView::Columns
+    }
+
+    pub fn new_document() -> Self {
+        Self {
+            meter: true,
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Draft {
     pub id: String,
@@ -169,6 +249,8 @@ pub struct Draft {
     #[serde(default)]
     pub right_chosen: bool,
     pub mode: usize,
+    #[serde(default)]
+    pub tools: AnalysisOptions,
     pub dirty: bool,
 }
 
@@ -207,9 +289,9 @@ pub struct Session {
     #[serde(default)]
     pub meter_overrides: Vec<crate::meter::Override>,
     #[serde(default)]
-    pub stress_mode: bool,
-    #[serde(default)]
-    pub meter_mode: bool,
+    pub secondary: crate::history::Annotations,
+    #[serde(flatten)]
+    pub tools: AnalysisOptions,
     #[serde(default)]
     pub cover_mode: bool,
     #[serde(default)]
@@ -460,8 +542,8 @@ pub fn restore_cover_side(
         std::mem::swap(&mut state.text, secondary);
         *right_chosen = false;
         state.rhyme_links.clear();
-        state.stress_marks.clear();
-        state.meter_overrides.clear();
+        state.stress_marks = std::mem::take(&mut state.secondary.stress_marks);
+        state.meter_overrides = std::mem::take(&mut state.secondary.meter_overrides);
     }
 }
 
@@ -751,11 +833,33 @@ mod tests {
         assert!(session.file_path.is_none());
         assert!(!session.compact_rhymes);
         assert_eq!(session.panels, PanelPreferences::default());
-        assert!(!session.stress_mode);
-        assert!(!session.meter_mode);
+        assert_eq!(session.tools, AnalysisOptions::default());
+        let old: Session = serde_json::from_str(
+            r#"{"text":"строка","dictionary_folder":"","stress_mode":true,"meter_mode":false}"#,
+        )
+        .unwrap();
+        assert!(old.tools.stress && old.tools.syllables && old.tools.view == MeterView::Scheme);
+        assert!(!old.tools.meter);
         assert!(!session.light_theme);
         assert!(session.meter_overrides.is_empty());
         assert!(session.stress_marks.is_empty());
+    }
+    #[test]
+    fn column_view_roundtrips_and_preserves_both_older_displays() {
+        for (symbols, prior) in [(true, MeterView::Scheme), (false, MeterView::Syllables)] {
+            let mut session: Session = serde_json::from_value(serde_json::json!({
+                "text": "Слово", "dictionary_folder": "", "meter_mode": true, "symbols": symbols,
+            }))
+            .unwrap();
+            assert_eq!(session.tools.view, prior);
+            session.tools.view = MeterView::Columns;
+            let saved = serde_json::to_value(&session).unwrap();
+            assert_eq!(saved["symbols"], false);
+            assert_eq!(saved["syllable_columns"], true);
+            let loaded: Session = serde_json::from_value(saved).unwrap();
+            assert_eq!(loaded.tools, session.tools);
+            assert!(loaded.tools.columns());
+        }
     }
 
     #[test]
@@ -791,8 +895,13 @@ mod tests {
                 word: "Первая".into(),
                 vowel: Some(0),
             }],
-            stress_mode: true,
-            meter_mode: true,
+            secondary: Default::default(),
+            tools: AnalysisOptions {
+                stress: true,
+                meter: true,
+                view: MeterView::Syllables,
+                syllables: false,
+            },
             cover_mode: false,
             original: "Идёт дождь".into(),
             right_chosen: true,
@@ -810,8 +919,7 @@ mod tests {
         assert_eq!(restored.file_path, Some(path.clone()));
         assert!(restored.compact_rhymes);
         assert_eq!(restored.panels, session.panels);
-        assert!(restored.stress_mode);
-        assert!(restored.meter_mode);
+        assert_eq!(restored.tools, session.tools);
         assert_eq!(restored.original, "Идёт дождь");
         assert!(restored.right_chosen);
         assert_eq!(restored.meter_overrides, session.meter_overrides);
